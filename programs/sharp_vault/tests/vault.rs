@@ -17,7 +17,10 @@ use {
         LiteSVM,
     },
     mock_swap::Op,
-    sharp_vault::{decayed_rate, floor_of, MIN_LEG_LAMPORTS, RATE_SCALE, WSOL_MINT},
+    sharp_vault::{
+        decayed_rate, floor_of, pool_rate, CP_AMM_ID, MIN_LEG_LAMPORTS, MIN_POOL_LAMPORTS, POOL_COOLDOWN_SLOTS,
+        RATE_SCALE, REF_MIN_LAMPORTS, WSOL_MINT,
+    },
     solana_keypair::Keypair,
     solana_message::{Message, VersionedMessage},
     solana_signer::Signer,
@@ -31,15 +34,10 @@ use {
 const LEGS: usize = 5;
 const DECIMALS: [u8; LEGS] = [8, 8, 8, 6, 8];
 /// Token base units per lamport, times RATE_SCALE (so leg 0 pays 0.05 units per lamport).
-const RATES: [u128; 7] = [
-    RATE_SCALE / 20,
-    RATE_SCALE / 7,
-    RATE_SCALE / 3,
-    RATE_SCALE / 1000,
-    RATE_SCALE / 11,
-    RATE_SCALE * 50,
-    RATE_SCALE * 50,
-];
+const RATES: [u128; 5] = [RATE_SCALE / 20, RATE_SCALE / 7, RATE_SCALE / 3, RATE_SCALE / 1000, RATE_SCALE / 11];
+/// SHARP/SOL pool depth in the tests that use the burn and liquidity slots: 1,000 SOL,
+/// at about 50 SHARP base units per lamport. Largest crank is 0.25% of it: 2.5 SOL.
+const DEPTH: u64 = 1_000 * SOL;
 const SUPPLY: u64 = 1_000_000_000 * 1_000_000;
 const SOL: u64 = 1_000_000_000;
 
@@ -60,6 +58,9 @@ const ZERO_AMOUNT: u32 = 6013;
 const BAD_BURN_BPS: u32 = 6015;
 const BAD_REDEEM_FEE: u32 = 6016;
 const BAD_LP_BPS: u32 = 6017;
+const BAD_POSITION: u32 = 6018;
+const TOO_BIG: u32 = 6020;
+const TOO_SOON: u32 = 6021;
 
 const VAULT_SO: &[u8] = include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../test-deploy/sharp_vault.so"));
 const MOCK_SO: &[u8] = include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../test-deploy/mock_swap.so"));
@@ -174,6 +175,8 @@ fn base() -> (LiteSVM, Keypair) {
     .unwrap();
     let admin = Keypair::new();
     svm.airdrop(&admin.pubkey(), 100_000 * SOL).unwrap();
+    // A live cluster's slot number is far past the cooldowns.
+    svm.warp_to_slot(100_000);
     (svm, admin)
 }
 
@@ -197,16 +200,16 @@ fn make_sharp(svm: &mut LiteSVM, admin: &Keypair, revoke: bool) -> Keypair {
     sharp
 }
 
-fn initialize_ix(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 7], mints: &[Pubkey]) -> Instruction {
+fn initialize_ix(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 5], mints: &[Pubkey]) -> Instruction {
     initialize_ix_burn(payer, sharp, rates, mints, 0)
 }
-fn initialize_ix_burn(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 7], mints: &[Pubkey], burn_bps: u16) -> Instruction {
+fn initialize_ix_burn(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 5], mints: &[Pubkey], burn_bps: u16) -> Instruction {
     initialize_ix_full(payer, sharp, rates, mints, burn_bps, 0)
 }
-fn initialize_ix_full(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 7], mints: &[Pubkey], burn_bps: u16, redeem_fee_bps: u16) -> Instruction {
+fn initialize_ix_full(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 5], mints: &[Pubkey], burn_bps: u16, redeem_fee_bps: u16) -> Instruction {
     initialize_ix_lp(payer, sharp, rates, mints, burn_bps, 0, redeem_fee_bps)
 }
-fn initialize_ix_lp(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 7], mints: &[Pubkey], burn_bps: u16, lp_bps: u16, redeem_fee_bps: u16) -> Instruction {
+fn initialize_ix_lp(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 5], mints: &[Pubkey], burn_bps: u16, lp_bps: u16, redeem_fee_bps: u16) -> Instruction {
     let mut metas = sharp_vault::accounts::Initialize {
         payer: *payer,
         vault: vault_pda(sharp),
@@ -272,6 +275,32 @@ impl Env {
     fn deposit(&mut self, amount: u64) {
         let ix = solana_system_interface::instruction::transfer(&self.admin.pubkey(), &self.vault, amount);
         send(&mut self.svm, &[ix], &[&self.admin]).expect("deposit");
+    }
+    /// Put a SHARP/SOL pool account (owned by the pool program) at the vault's pool
+    /// address, priced at about `rate` SHARP base units per lamport (times RATE_SCALE)
+    /// and holding `depth` lamports at that price. Returns the exact pool rate.
+    fn set_amm(&mut self, rate: u128, depth: u64) -> u128 {
+        let sqrt_price = (18446744073709551616.0 * (RATE_SCALE as f64 / rate as f64).sqrt()) as u128;
+        let liquidity = ((depth as u128) << 64) / sqrt_price * (1u128 << 64);
+        let mut data = vec![0u8; 1112];
+        data[sharp_vault::POOL_LIQUIDITY_OFFSET..][..16].copy_from_slice(&liquidity.to_le_bytes());
+        data[sharp_vault::POOL_SQRT_PRICE_OFFSET..][..16].copy_from_slice(&sqrt_price.to_le_bytes());
+        let amm = self.state().pool;
+        self.svm
+            .set_account(amm, solana_account::Account { lamports: 10_000_000, data, owner: CP_AMM_ID, executable: false, rent_epoch: 0 })
+            .unwrap();
+        pool_rate(sqrt_price).unwrap()
+    }
+    fn skip_slots(&mut self, n: u64) {
+        let slot = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        let now = self.now();
+        self.svm.warp_to_slot(slot + n);
+        let mut c = self.svm.get_sysvar::<solana_clock::Clock>();
+        c.unix_timestamp = now;
+        self.svm.set_sysvar(&c);
+    }
+    fn cooldown(&mut self) {
+        self.skip_slots(POOL_COOLDOWN_SLOTS);
     }
     fn now(&self) -> i64 {
         self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp
@@ -515,11 +544,11 @@ fn crank_enforces_the_callers_min_out() {
 fn crank_refuses_a_price_below_the_floor_even_with_min_out_zero() {
     let mut e = env();
     e.deposit(5 * SOL);
-    // 3% under the reference is the limit.
-    let bad = e.out_at(1, SOL, 9_699);
+    // 1% under the reference is the limit.
+    let bad = e.out_at(1, SOL, 9_899);
     let (ops, accts) = e.swap_ops(1, SOL, bad);
     expect_custom(e.crank_ops(1, SOL, 0, ops, accts), BELOW_FLOOR);
-    e.crank(1, SOL, 9_701).expect("just inside the tolerance");
+    e.crank(1, SOL, 9_901).expect("just inside the tolerance");
     // A crank inside the tolerance does not move the reference down.
     assert_eq!(e.state().ref_rate[1], RATES[1]);
 }
@@ -528,47 +557,103 @@ fn crank_refuses_a_price_below_the_floor_even_with_min_out_zero() {
 fn repeated_cheap_cranks_cannot_walk_the_floor_down() {
     let mut e = env();
     e.deposit(50 * SOL);
+    let t0 = e.state().ref_time[0];
     for _ in 0..5 {
-        e.crank(0, SOL, 9_701).expect("inside tolerance");
+        e.crank(0, SOL, 9_901).expect("inside tolerance");
     }
-    assert_eq!(e.state().ref_rate[0], RATES[0]);
-    expect_custom(e.crank(0, SOL, 9_600), BELOW_FLOOR);
+    assert_eq!((e.state().ref_rate[0], e.state().ref_time[0]), (RATES[0], t0));
+    expect_custom(e.crank(0, SOL, 9_890), BELOW_FLOOR);
 }
 
 #[test]
-fn the_floor_loosens_with_time_and_a_better_price_resets_it() {
+fn the_floor_loosens_fast_to_ten_percent_then_slowly_and_a_sized_crank_winds_it_back() {
     let mut e = env();
     e.deposit(50 * SOL);
-    expect_custom(e.crank(0, SOL, 9_000), BELOW_FLOOR);
-    // 0.5% an hour: after 16 hours the reference is 8% lower, the floor about 10.8% lower.
+    expect_custom(e.crank(0, SOL, 9_500), BELOW_FLOOR);
+    // 0.5% an hour: after 16 hours the reference is 8% lower, the floor 8.92% lower.
     e.wait(16 * 3600);
     let v = e.state();
-    let reference = decayed_rate(v.ref_rate[0], v.ref_time[0], e.now());
-    assert_eq!(reference, RATES[0] / 100 * 92);
-    expect_custom(e.crank(0, SOL, 8_900), BELOW_FLOOR);
-    e.crank(0, SOL, 9_000).expect("allowed after the floor loosened");
-    assert_eq!(e.state().ref_rate[0], RATES[0], "a price under the reference leaves it alone");
-    // A price above the loosened reference becomes the new reference, timed now.
-    e.crank(0, SOL, 9_500).expect("better price");
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 100 * 92);
+    expect_custom(e.crank(0, SOL, 9_100), BELOW_FLOOR);
+    e.crank(0, SOL, 9_110).expect("allowed after the floor loosened");
     let v = e.state();
-    assert_eq!(v.ref_rate[0], RATES[0] / 100 * 95);
-    assert_eq!(v.ref_time[0], e.now());
-    assert_eq!(floor_of(v.ref_rate[0]), v.ref_rate[0] / 100 * 97);
-    expect_custom(e.crank(0, SOL, 9_000), BELOW_FLOOR);
+    assert_eq!(v.ref_rate[0], RATES[0], "the stored reference never moves down");
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 100 * 92, "a price under the loosened reference leaves it alone");
+    // A small crank at a better price changes nothing either.
+    e.crank(0, REF_MIN_LAMPORTS - 1, 9_500).expect("small crank");
+    let v = e.state();
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 100 * 92);
+    // A crank of at least 0.2 SOL above the loosened reference winds the loosening
+    // back to the price it paid. The stored reference stays.
+    e.crank(0, REF_MIN_LAMPORTS, 9_500).expect("better price, sized");
+    let v = e.state();
+    assert_eq!(v.ref_rate[0], RATES[0]);
+    let r = decayed_rate(v.ref_rate[0], v.ref_time[0], e.now());
+    assert!(r <= RATES[0] / 100 * 95 && r >= RATES[0] / 10_000 * 9_498, "loosened reference is now the price paid (within a basis point): {r}");
+    expect_custom(e.crank(0, SOL, 9_390), BELOW_FLOOR);
+    e.crank(0, SOL, 9_410).expect("1% under the price last paid");
+    // At market or better: all loosening is gone.
+    e.crank(0, SOL, 10_000).expect("market");
+    let v = e.state();
+    assert_eq!((v.ref_rate[0], v.ref_time[0]), (RATES[0], e.now()));
+    expect_custom(e.crank(0, SOL, 9_890), BELOW_FLOOR);
+
+    // Left alone: 10% after 20 hours, then 2% a day. Worst price a crank may pay:
+    for (hours, floor_bps) in [(20i64, 8_910u128), (44, 8_712), (20 + 10 * 24, 6_930)] {
+        let mut c = e.svm.get_sysvar::<solana_clock::Clock>();
+        c.unix_timestamp = e.state().ref_time[0] + hours * 3600;
+        e.svm.set_sysvar(&c);
+        let v = e.state();
+        assert_eq!(floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now())), RATES[0] / 10_000 * floor_bps, "after {hours} h");
+        expect_custom(e.crank(0, MIN_LEG_LAMPORTS, floor_bps - 5), BELOW_FLOOR);
+        e.crank(0, MIN_LEG_LAMPORTS, floor_bps + 1).expect("at the floor");
+    }
+    // It never loosens past 90%.
+    e.wait(5 * 365 * 86_400);
+    let v = e.state();
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 10);
 }
 
 #[test]
-fn one_crank_can_raise_the_reference_by_five_percent_at_most() {
+fn the_reference_rises_half_a_percent_an_hour_at_most_and_only_by_sized_cranks() {
     let mut e = env();
     e.deposit(50 * SOL);
-    e.crank(3, SOL, 30_000).expect("a gift of a price");
-    assert_eq!(e.state().ref_rate[3], RATES[3] / 100 * 105);
-    // The honest price is still accepted afterwards (inside the 3% tolerance of +5%... no: 100/105 is 4.8% under).
+    // Twenty small cranks at three times the price: nothing moves (review finding M-2).
+    for _ in 0..20 {
+        e.crank(3, MIN_LEG_LAMPORTS, 30_000).expect("small gift");
+    }
+    assert_eq!(e.state().ref_rate[3], RATES[3]);
+    e.crank(3, SOL, 10_000).expect("the honest price still passes");
+    // No step in the first hour after the vault is set up, even for a sized crank.
+    e.crank(3, REF_MIN_LAMPORTS, 30_000).expect("sized gift, too early");
+    assert_eq!(e.state().ref_rate[3], RATES[3]);
+    e.wait(3600);
+    // A sized crank at a gift of a price: one step of 0.5%.
+    e.crank(3, REF_MIN_LAMPORTS, 30_000).expect("sized gift");
+    assert_eq!(e.state().ref_rate[3], RATES[3] / 1000 * 1005);
+    // No second step inside the hour, whatever is paid.
+    e.crank(3, SOL, 30_000).expect("another gift");
+    assert_eq!(e.state().ref_rate[3], RATES[3] / 1000 * 1005);
+    // The honest price still passes: one step is inside the 1% tolerance.
+    e.crank(3, SOL, 10_000).expect("honest price after one step");
+    // An hour later the next step is possible.
+    e.wait(3600);
+    e.crank(3, REF_MIN_LAMPORTS, 30_000).expect("second step");
+    assert_eq!(e.state().ref_rate[3], RATES[3] / 1000 * 1005 / 1000 * 1005);
+    // Pumped for a whole day (24 steps, the most there can be) the reference is 12.7%
+    // up and honest cranks wait. They pass again once the loosening has caught up.
+    for _ in 0..22 {
+        e.deposit(SOL);
+        e.wait(3600);
+        e.crank(3, REF_MIN_LAMPORTS, 30_000).expect("pump");
+    }
+    let pumped = e.state().ref_rate[3];
+    assert!(pumped > RATES[3] / 1000 * 1127 && pumped < RATES[3] / 1000 * 1128);
     expect_custom(e.crank(3, SOL, 10_000), BELOW_FLOOR);
-    e.crank(3, SOL, 10_200).expect("within tolerance of the raised reference");
-    // And it frees itself with time.
-    e.wait(5 * 3600);
-    e.crank(3, SOL, 10_000).expect("honest price after the reference loosened");
+    e.wait(24 * 3600);
+    expect_custom(e.crank(3, SOL, 10_000), BELOW_FLOOR);
+    e.wait(16 * 3600);
+    e.crank(3, SOL, 10_000).expect("honest price 40 hours after the pump stopped");
 }
 
 #[test]
@@ -818,7 +903,7 @@ fn the_program_has_exactly_five_instructions_and_no_withdraw() {
     assert!(name(3).ends_with("LpAdd") && name(4).ends_with("ClaimLpFees"));
     // The lp address signs for the pool program and one token close, never for a swap.
     assert_eq!(src.matches("LP_SEED, sharp_mint.as_ref(), &[lp_bump]").count(), 2);
-    assert_eq!(src.matches("invoke_signed(").count(), 4, "one swap (vault), add, lock, claim (lp)");
+    assert_eq!(src.matches("invoke_signed(").count(), 5, "swap and redeem transfer (vault), add, lock, claim (lp)");
 }
 
 // -------------------------------------------------------------- buy and burn
@@ -855,6 +940,7 @@ fn burn_crank(e: &mut Env, b: &BurnAccts, amount_in: u64, out: u64, min_out: u64
     metas.extend(e.vaults.iter().map(|v| AccountMeta::new(*v, false)));
     metas.push(AccountMeta::new(b.vault_sharp, false));
     metas.push(AccountMeta::new(e.sharp.pubkey(), false));
+    metas.push(AccountMeta::new_readonly(e.state().pool, false));
     metas.push(AccountMeta::new_readonly(e.vault, false));
     metas.push(AccountMeta::new_readonly(e.pool, false));
     metas.push(AccountMeta::new_readonly(TOK, false));
@@ -882,13 +968,6 @@ fn burn_bps_is_fixed_at_initialize_and_capped() {
     let sharp = make_sharp(&mut svm, &admin, true);
     let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), RATES, &mints, 5_001);
     expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_BURN_BPS);
-    let mut zero = RATES;
-    zero[5] = 0;
-    let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), zero, &mints, 2_000);
-    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), ZERO_RATE);
-    // With the burn off, a zero SHARP rate is fine.
-    let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), zero, &mints, 0);
-    send(&mut svm, &[ix], &[&admin, &sharp]).expect("burn off");
     assert_eq!(env_burn(5_000).state().burn_bps, 5_000);
 }
 
@@ -896,6 +975,7 @@ fn burn_bps_is_fixed_at_initialize_and_capped() {
 fn with_burn_off_nothing_is_set_aside_and_the_burn_slot_cannot_run() {
     let mut e = env_burn(0);
     let b = burn_setup(&mut e);
+    e.set_amm(RATE_SCALE * 50, DEPTH);
     e.deposit(10 * SOL);
     e.crank(0, SOL, 10_000).expect("crank");
     let v = e.state();
@@ -909,6 +989,7 @@ fn with_burn_off_nothing_is_set_aside_and_the_burn_slot_cannot_run() {
 fn with_burn_at_20_percent_sol_is_split_and_sharp_is_bought_and_burned() {
     let mut e = env_burn(2_000);
     let b = burn_setup(&mut e);
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
     e.deposit(10 * SOL);
     e.crank(0, SOL, 10_000).expect("crank a leg");
     let leg = 8 * SOL / 5;
@@ -918,7 +999,7 @@ fn with_burn_at_20_percent_sol_is_split_and_sharp_is_bought_and_burned() {
     let ix = spl_token_interface::instruction::transfer(&TOK, &from, &b.vault_sharp, &e.admin.pubkey(), &[], 777).unwrap();
     let admin = e.admin.insecure_clone();
     send(&mut e.svm, &[ix], &[&admin]).expect("donate");
-    let out = 50 * SOL; // RATES[5] is 50 SHARP base units per lamport
+    let out = (rate * SOL as u128 / RATE_SCALE) as u64; // the pool's own price: about 50 per lamport
     burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp).expect("buy and burn");
     assert_eq!(supply(&e.svm, &e.sharp.pubkey()), SUPPLY - out - 777);
     assert_eq!(balance(&e.svm, &b.vault_sharp), 0);
@@ -926,29 +1007,73 @@ fn with_burn_at_20_percent_sol_is_split_and_sharp_is_bought_and_burned() {
     assert_eq!(v.burned, out + 777);
     assert_eq!(v.owed[5], SOL);
     assert_eq!(balance(&e.svm, &e.pool_wsol), 2 * SOL);
-    // Same guards as the legs.
-    expect_custom(burn_crank(&mut e, &b, SOL, out * 96 / 100, 0, b.vault_sharp), BELOW_FLOOR);
+    // The two pool slots share a cooldown of 150 slots.
+    expect_custom(burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp), TOO_SOON);
+    e.skip_slots(POOL_COOLDOWN_SLOTS - 1);
+    expect_custom(burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp), TOO_SOON);
+    e.skip_slots(1);
+    // The floor is the pool's price less 1.5%.
+    expect_custom(burn_crank(&mut e, &b, SOL, out / 10_000 * 9_849, 0, b.vault_sharp), BELOW_FLOOR);
     expect_custom(burn_crank(&mut e, &b, SOL, out, out + 1, b.vault_sharp), MIN_OUT);
     expect_custom(burn_crank(&mut e, &b, SOL + 1, out, 0, b.vault_sharp), NOT_OWED);
+    expect_custom(burn_crank(&mut e, &b, MIN_POOL_LAMPORTS - 1, out, 0, b.vault_sharp), TOO_SMALL);
     let stranger_acct = ata(&e.admin.pubkey(), &e.sharp.pubkey(), &TOK);
     expect_custom(burn_crank(&mut e, &b, SOL, out, 0, stranger_acct), MIN_OUT);
-    burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp).expect("second burn");
-    assert_eq!(e.state().burned, 2 * out + 777);
+    let low = out / 10_000 * 9_851;
+    burn_crank(&mut e, &b, SOL, low, low, b.vault_sharp).expect("second burn, just above the floor");
+    assert_eq!(e.state().burned, out + low + 777);
     assert_eq!(e.state().owed[5], 0);
+}
+
+#[test]
+fn the_pool_slots_follow_the_pool_price_at_once_and_have_a_size_cap() {
+    let mut e = env_burn(2_000);
+    let b = burn_setup(&mut e);
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
+    e.deposit(100 * SOL); // 20 SOL for the burn slot
+    let out_at = |rate: u128, lamports: u64| (rate * lamports as u128 / RATE_SCALE) as u64;
+    // At most 0.25% of the pool's SOL: 2.5 SOL here.
+    let cap = DEPTH / 400;
+    expect_custom(burn_crank(&mut e, &b, cap + SOL / 100, out_at(rate, cap + SOL / 100), 0, b.vault_sharp), TOO_BIG);
+    burn_crank(&mut e, &b, cap - SOL / 100, out_at(rate, cap - SOL / 100), 0, b.vault_sharp).expect("under the cap");
+    // SHARP halves against SOL (the pool now pays 100 per lamport). The old price is
+    // refused at once: no waiting, no stale reference (review finding H-1b).
+    e.cooldown();
+    let rate2 = e.set_amm(RATE_SCALE * 100, DEPTH);
+    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate, SOL), 0, b.vault_sharp), BELOW_FLOOR);
+    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate2, SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
+    burn_crank(&mut e, &b, SOL, out_at(rate2, SOL) / 1000 * 986, 0, b.vault_sharp).expect("1.4% under the pool price");
+    // SHARP triples (a launch pump): the slot cranks straight away at the new price.
+    e.cooldown();
+    let rate3 = e.set_amm(RATE_SCALE * 100 / 3, DEPTH);
+    burn_crank(&mut e, &b, SOL, out_at(rate3, SOL), 0, b.vault_sharp).expect("no stall after a pump");
+    // However long nobody cranks, the floor does not loosen.
+    e.wait(400 * 3600);
+    e.cooldown();
+    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate3, SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
+    // A shallow pool takes small cranks only.
+    e.set_amm(RATE_SCALE * 100 / 3, 10 * SOL);
+    expect_custom(burn_crank(&mut e, &b, SOL / 10, out_at(rate3, SOL / 10), 0, b.vault_sharp), TOO_BIG);
+    burn_crank(&mut e, &b, SOL / 50, out_at(rate3, SOL / 50), 0, b.vault_sharp).expect("0.2% of a 10 SOL pool");
+    // The pool account must be the vault's own pool, owned by the pool program.
+    e.cooldown();
+    let amm = e.state().pool;
+    let mut acc = e.svm.get_account(&amm).unwrap();
+    acc.owner = TOK;
+    e.svm.set_account(amm, acc).unwrap();
+    expect_custom(burn_crank(&mut e, &b, SOL / 50, out_at(rate3, SOL / 50), 0, b.vault_sharp), BAD_POSITION);
 }
 
 #[test]
 fn burns_raise_what_each_remaining_token_redeems() {
     let mut e = env_burn(2_000);
     let b = burn_setup(&mut e);
+    e.set_amm(RATE_SCALE * 50, DEPTH);
     e.deposit(10 * SOL);
     for leg in 0..LEGS {
         e.crank(leg, 8 * SOL / 5, 10_000).expect("crank");
     }
     let out = SUPPLY / 4; // burn a quarter of the supply at a generous rate
-    let mut c = e.svm.get_sysvar::<solana_clock::Clock>();
-    c.unix_timestamp += 1;
-    e.svm.set_sysvar(&c);
     burn_crank(&mut e, &b, 2 * SOL, out, out, b.vault_sharp).expect("burn");
     let live = supply(&e.svm, &e.sharp.pubkey());
     assert_eq!(live, SUPPLY - out);
@@ -1071,6 +1196,7 @@ fn lp_crank(e: &mut Env, l: &LpAccts, amount_in: u64, out: u64, min_out: u64, to
     metas.extend(e.vaults.iter().map(|v| AccountMeta::new(*v, false)));
     metas.push(AccountMeta::new(fixed[0], false));
     metas.push(AccountMeta::new(fixed[1], false));
+    metas.push(AccountMeta::new_readonly(e.state().pool, false));
     metas.push(AccountMeta::new_readonly(e.vault, false));
     metas.push(AccountMeta::new_readonly(e.pool, false));
     metas.push(AccountMeta::new_readonly(TOK, false));
@@ -1103,12 +1229,6 @@ fn lp_bps_is_fixed_at_initialize_and_capped() {
     expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_LP_BPS);
     let ix = initialize_ix_lp(&a, &sharp.pubkey(), RATES, &mints, 5_001, 0, 0);
     expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_BURN_BPS);
-    let mut zero = RATES;
-    zero[6] = 0;
-    let ix = initialize_ix_lp(&a, &sharp.pubkey(), zero, &mints, 0, THIRD, 0);
-    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), ZERO_RATE);
-    let ix = initialize_ix_lp(&a, &sharp.pubkey(), zero, &mints, 0, 0, 0);
-    send(&mut svm, &[ix], &[&admin, &sharp]).expect("lp off");
     let v = env_lp(3_500, 3_500, 0).state();
     assert_eq!((v.burn_bps, v.lp_bps), (3_500, 3_500));
     let v = env_lp(5_000, 2_000, 0).state();
@@ -1136,6 +1256,7 @@ fn thirds_split_burn_liquidity_and_five_stocks() {
 fn with_lp_off_the_liquidity_slot_cannot_run() {
     let mut e = env_lp(2_000, 0, 0);
     let l = lp_setup(&mut e);
+    e.set_amm(RATE_SCALE * 50, DEPTH);
     e.deposit(10 * SOL);
     e.crank(0, SOL, 10_000).expect("crank");
     assert_eq!(e.state().owed[6], 0);
@@ -1152,12 +1273,14 @@ fn liquidity_slot_buys_sharp_for_the_lp_address_and_wraps_the_matching_sol() {
     assert_eq!(e.state().owed[6], 2 * SOL);
     let ok = [l.lp_sharp, l.lp_wsol];
     let amount = SOL / 2;
-    let out = 50 * amount; // RATES[6]: 50 SHARP base units per lamport
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
+    let out = 50 * amount; // just above the pool's own price of about 50 per lamport
+    assert!(rate <= RATE_SCALE * 50 && rate > RATE_SCALE * 4999 / 100);
 
     // Guards first. More than half of the slot: refused (the other half is the pairing).
     expect_custom(lp_crank(&mut e, &l, SOL + 1, 50 * (SOL + 1), 0, l.lp_sharp, ok), NOT_OWED);
-    expect_custom(lp_crank(&mut e, &l, MIN_LEG_LAMPORTS - 1, 1, 0, l.lp_sharp, ok), TOO_SMALL);
-    expect_custom(lp_crank(&mut e, &l, amount, out * 96 / 100, 0, l.lp_sharp, ok), BELOW_FLOOR);
+    expect_custom(lp_crank(&mut e, &l, MIN_POOL_LAMPORTS - 1, 1, 0, l.lp_sharp, ok), TOO_SMALL);
+    expect_custom(lp_crank(&mut e, &l, amount, out * 98 / 100, 0, l.lp_sharp, ok), BELOW_FLOOR);
     expect_custom(lp_crank(&mut e, &l, amount, out, out + 1, l.lp_sharp, ok), MIN_OUT);
     // SHARP delivered anywhere else (the vault's own account, a stranger's) does not count.
     expect_custom(lp_crank(&mut e, &l, amount, out, 0, b_vault_sharp, ok), MIN_OUT);
@@ -1183,6 +1306,8 @@ fn liquidity_slot_buys_sharp_for_the_lp_address_and_wraps_the_matching_sol() {
     // A second call pairs everything now waiting: 0.75 SOL worth of SHARP against the
     // 0.5 SOL already wrapped, so 0.25 more is wrapped.
     let q = SOL / 4;
+    expect_custom(lp_crank(&mut e, &l, q, 50 * q, 0, l.lp_sharp, ok), TOO_SOON);
+    e.cooldown();
     lp_crank(&mut e, &l, q, 50 * q, 0, l.lp_sharp, ok).expect("second lp crank");
     assert_eq!(balance(&e.svm, &l.lp_sharp), out + 50 * q);
     assert_eq!(balance(&e.svm, &l.lp_wsol), amount + q);
@@ -1194,6 +1319,7 @@ fn liquidity_slot_buys_sharp_for_the_lp_address_and_wraps_the_matching_sol() {
         spl_token_interface::instruction::sync_native(&TOK, &l.lp_wsol).unwrap(),
     ];
     send(&mut e.svm, &gift, &[&admin]).expect("gift");
+    e.cooldown();
     lp_crank(&mut e, &l, q, 50 * q, 0, l.lp_sharp, ok).expect("third lp crank");
     assert_eq!(balance(&e.svm, &l.lp_wsol), amount + 2 * q, "nothing new wrapped: the gift covered it");
     assert_eq!(e.state().owed[6], SOL - 3 * q);
@@ -1204,6 +1330,7 @@ fn the_burn_slot_cannot_burn_what_waits_for_the_pool_and_redeem_never_pays_it() 
     let mut e = env_lp(2_000, 2_000, 0);
     let l = lp_setup(&mut e);
     let vault_sharp = create_ata(&mut e.svm, &e.admin.insecure_clone(), &e.vault, &e.sharp.pubkey(), &TOK);
+    e.set_amm(RATE_SCALE * 50, DEPTH);
     e.deposit(10 * SOL);
     lp_crank(&mut e, &l, SOL, 50 * SOL, 0, l.lp_sharp, [l.lp_sharp, l.lp_wsol]).expect("lp crank");
     let (waiting_sharp, waiting_sol) = (balance(&e.svm, &l.lp_sharp), balance(&e.svm, &l.lp_wsol));
@@ -1214,6 +1341,8 @@ fn the_burn_slot_cannot_burn_what_waits_for_the_pool_and_redeem_never_pays_it() 
     expect_custom(burn_crank(&mut e, &b, SOL, 50 * SOL, 0, l.lp_sharp), BAD_VAULT);
     // The real burn leaves the lp account alone.
     let b = BurnAccts { vault_sharp, pool_sharp: l.pool_sharp };
+    expect_custom(burn_crank(&mut e, &b, SOL, 50 * SOL, 0, vault_sharp), TOO_SOON);
+    e.cooldown();
     burn_crank(&mut e, &b, SOL, 50 * SOL, 0, vault_sharp).expect("burn");
     assert_eq!(balance(&e.svm, &l.lp_sharp), waiting_sharp);
 
@@ -1227,4 +1356,183 @@ fn the_burn_slot_cannot_burn_what_waits_for_the_pool_and_redeem_never_pays_it() 
     assert_eq!(paid, (pending as u128 * (left / 4) as u128 / left as u128) as u64);
     assert_eq!((balance(&e.svm, &l.lp_sharp), balance(&e.svm, &l.lp_wsol)), (waiting_sharp, waiting_sol));
     assert_eq!(lamports(&e.svm, &l.lp), 0);
+}
+
+// ------------------------------------------------- review findings, re-run
+// The reviewer's proofs of concept against commit e818ac1, adapted to the fixed
+// program: each one now shows the attack failing, or its bounded remainder.
+
+/// Attacker crank on `leg`: the vault gets `to_vault`, the attacker's account `to_attacker`.
+fn skim_crank(e: &mut Env, attacker: &Keypair, mine: &Pubkey, leg: usize, amount_in: u64, to_vault: u64, to_attacker: u64) -> TxResult {
+    let (mut ops, mut accts) = e.swap_ops(leg, amount_in, to_vault);
+    if to_attacker > 0 {
+        ops.push(Op::Give(to_attacker));
+        accts.push(AccountMeta::new_readonly(e.mints[leg], false));
+        accts.push(AccountMeta::new(e.pool_legs[leg], false));
+        accts.push(AccountMeta::new(*mine, false));
+    }
+    let ix = e.crank_ix(&attacker.pubkey(), leg as u8, amount_in, 0, ops, accts);
+    send(&mut e.svm, &[ix], &[attacker])
+}
+
+/// H-1. An attacker takes every crank of a stock leg at exactly the floor, for 200
+/// hours, while the true price never moves. Before: 3%, 14.6%, 51.5%, 99.99%, and then
+/// a reference of nearly zero for good. Now: 1%, 11.2%, 17.5%, 25.75%, the stored
+/// reference never moves, and one honest crank of 0.2 SOL puts the attacker back to 1%.
+#[test]
+fn h1_an_attacker_taking_every_crank_at_the_floor_is_bounded() {
+    let mut e = env();
+    let attacker = Keypair::new();
+    e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
+    let mine = create_ata(&mut e.svm, &attacker, &attacker.pubkey(), &e.mints[0], &T22);
+    let (ref0, time0) = (e.state().ref_rate[0], e.state().ref_time[0]);
+    let market = e.out_at(0, SOL, 10_000);
+    let mut prev = 0u64;
+    let mut shares = vec![];
+    for (wait_h, want_bps) in [(0i64, 100u64), (24, 1123), (76, 1750), (100, 2575)] {
+        e.wait(wait_h * 3600);
+        e.deposit(5 * SOL); // leg 0 is owed 1 SOL of it
+        let v = e.state();
+        let floor = floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()));
+        let to_vault = (floor * SOL as u128).div_ceil(RATE_SCALE) as u64;
+        // One unit less for the vault is refused.
+        expect_custom(skim_crank(&mut e, &attacker, &mine, 0, SOL, to_vault - 1, market - to_vault + 1), BELOW_FLOOR);
+        skim_crank(&mut e, &attacker, &mine, 0, SOL, to_vault, market - to_vault).expect("attacker crank at the floor");
+        let took = balance(&e.svm, &mine) - prev;
+        prev += took;
+        let bps = took as u128 * 10_000 / market as u128;
+        println!("H-1: +{wait_h}h  vault got {to_vault} of {market} units, attacker kept {took} ({bps} bps)");
+        assert!((bps as i64 - want_bps as i64).abs() <= 2, "attacker share {bps} bps, expected {want_bps}");
+        shares.push(bps);
+        let v = e.state();
+        assert_eq!((v.ref_rate[0], v.ref_time[0]), (ref0, time0), "cranks at the floor move nothing");
+    }
+    // One honest crank of 0.2 SOL at the market price winds everything back.
+    e.deposit(5 * SOL);
+    e.crank(0, REF_MIN_LAMPORTS, 10_000).expect("honest sized crank");
+    let v = e.state();
+    assert_eq!((v.ref_rate[0], v.ref_time[0]), (ref0, e.now()));
+    let to_vault = e.out_at(0, SOL / 2, 9_899);
+    expect_custom(skim_crank(&mut e, &attacker, &mine, 0, SOL / 2, to_vault, 1), BELOW_FLOOR);
+}
+
+/// H-1b for a stock leg, stated plainly: with no price feed, the reference follows a
+/// rising market only 0.5% per hour. If SOL jumps 20% against a stock in one go, a
+/// crank may still pay the old reference less 1%, so 17.5% of that crank's tokens can
+/// be kept by whoever cranks first. It closes as sized honest cranks step the
+/// reference up. (For the burn and liquidity slots this is gone: see
+/// `the_pool_slots_follow_the_pool_price_at_once_and_have_a_size_cap`.)
+#[test]
+fn h1b_remainder_on_stock_legs_after_a_jump_in_the_market() {
+    let mut e = env();
+    let attacker = Keypair::new();
+    e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
+    let mine = create_ata(&mut e.svm, &attacker, &attacker.pubkey(), &e.mints[0], &T22);
+    e.deposit(50 * SOL);
+    let market = e.out_at(0, SOL, 12_000);
+    let to_vault = e.out_at(0, SOL, 9_901);
+    skim_crank(&mut e, &attacker, &mine, 0, SOL, to_vault, market - to_vault).expect("crank at the floor");
+    let bps = balance(&e.svm, &mine) as u128 * 10_000 / market as u128;
+    println!("H-1b: after a 20% jump the first cranker can keep {bps} bps of that crank");
+    assert!((1_740..=1_760).contains(&bps));
+    // Honest sized cranks at the new market price step the reference up, one step an hour.
+    for step in 1..=3u32 {
+        e.wait(3600);
+        e.crank(0, REF_MIN_LAMPORTS, 12_000).expect("honest crank");
+        assert!(e.state().ref_rate[0] > RATES[0] / 1000 * (1000 + 5 * step as u128 - 1));
+    }
+}
+
+/// M-1. One frozen component account used to stop every crank on every slot. Now only
+/// the frozen leg itself cannot be bought (the token program refuses the delivery).
+#[test]
+fn m1_one_frozen_leg_no_longer_blocks_the_other_slots() {
+    let mut e = env_lp(2_000, 2_000, 0);
+    let b = burn_setup(&mut e);
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
+    e.deposit(20 * SOL);
+    e.crank(0, SOL / 2, 10_000).expect("before the freeze");
+    // Stand-in for the issuer's FreezeAccount on the vault's leg 0 account.
+    let mut acc = e.svm.get_account(&e.vaults[0]).unwrap();
+    acc.data[108] = 2;
+    e.svm.set_account(e.vaults[0], acc).unwrap();
+    for leg in 1..LEGS {
+        e.crank(leg, SOL / 2, 10_000).expect("other legs still buy");
+    }
+    burn_crank(&mut e, &b, SOL, (rate * SOL as u128 / RATE_SCALE) as u64, 0, b.vault_sharp).expect("the burn slot still runs");
+    assert!(e.crank(0, SOL / 2, 10_000).is_err(), "the frozen leg cannot receive");
+    // A holder can still leave, skipping the frozen leg.
+    let h = e.holder(SUPPLY / 10);
+    assert!(e.redeem(&h, SUPPLY / 10, 0).is_err());
+    e.redeem(&h, SUPPLY / 10, 1).expect("redeem skipping the frozen leg");
+}
+
+/// M-2. Twenty small overpaying cranks used to put the floor 2.6 times above the
+/// market and stall the leg for days. Now they move nothing.
+#[test]
+fn m2_small_cranks_cannot_pump_a_reference() {
+    let mut e = env();
+    let attacker = Keypair::new();
+    e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
+    e.deposit(50 * SOL);
+    for _ in 0..20 {
+        let out = e.out_at(0, MIN_LEG_LAMPORTS, 10_500);
+        skim_crank(&mut e, &attacker, &Pubkey::default(), 0, MIN_LEG_LAMPORTS, out, 0).expect("small overpaying crank");
+    }
+    assert_eq!(e.state().ref_rate[0], RATES[0]);
+    e.crank(0, SOL, 10_000).expect("the honest market price still passes");
+}
+
+/// Reviewer 2, item 2. The cranker's signature is not passed on to the swap program,
+/// so a swap that tries to act for the cranker (here: take the cranker's own wrapped
+/// SOL) fails, whatever the transaction around it was signed by.
+#[test]
+fn the_crankers_signature_never_reaches_the_swap() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let cranker = Keypair::new();
+    e.svm.airdrop(&cranker.pubkey(), 10 * SOL).unwrap();
+    let my_wsol = create_ata(&mut e.svm, &cranker, &cranker.pubkey(), &WSOL_MINT, &TOK);
+    let wrap = [
+        solana_system_interface::instruction::transfer(&cranker.pubkey(), &my_wsol, 3 * SOL),
+        spl_token_interface::instruction::sync_native(&TOK, &my_wsol).unwrap(),
+    ];
+    send(&mut e.svm, &wrap, &[&cranker]).expect("wrap");
+    let out = e.out_at(0, SOL, 10_000);
+    // The swap's authority is the cranker, and it takes 1 SOL from the vault as it
+    // should plus 2 SOL from the cranker's own account.
+    let (mut ops, mut accts) = e.swap_ops(0, SOL, out);
+    ops.push(Op::Take(2 * SOL));
+    accts.push(AccountMeta::new_readonly(WSOL_MINT, false));
+    accts.push(AccountMeta::new(my_wsol, false));
+    accts.push(AccountMeta::new(e.pool_wsol, false));
+    let mut ix = e.crank_ix(&cranker.pubkey(), 0, SOL, out, ops, accts);
+    let at = ix.accounts.iter().rposition(|m| m.pubkey == e.vault && !m.is_writable).unwrap();
+    ix.accounts[at] = AccountMeta::new_readonly(cranker.pubkey(), true);
+    let res = send(&mut e.svm, &[ix], &[&cranker]);
+    assert!(res.is_err(), "a swap acting for the cranker must fail");
+    assert_eq!(balance(&e.svm, &my_wsol), 3 * SOL);
+    assert_eq!(e.pending(), 5 * SOL);
+}
+
+/// A leg whose vault token account does not exist is left out of a redeem. Nothing
+/// extra is paid on the other legs.
+#[test]
+fn redeem_leaves_out_a_leg_with_no_vault_account_and_pays_nothing_extra() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    for leg in [0, 1, 3, 4] {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    e.svm.set_account(e.vaults[2], solana_account::Account::default()).unwrap();
+    let held: Vec<u64> = (0..LEGS).map(|i| if i == 2 { 0 } else { balance(&e.svm, &e.vaults[i]) }).collect();
+    let h = e.holder(SUPPLY / 4);
+    let sol_before = lamports(&e.svm, &h.0.pubkey());
+    let pending = e.pending();
+    e.redeem(&h, SUPPLY / 4, 0).expect("redeem");
+    for i in [0, 1, 3, 4] {
+        assert_eq!(balance(&e.svm, &h.2[i]), held[i] / 4, "leg {i}");
+    }
+    assert_eq!(balance(&e.svm, &h.2[2]), 0);
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - sol_before, pending / 4);
 }

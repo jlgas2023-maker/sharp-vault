@@ -187,7 +187,7 @@ pub fn init_ixs(
     sharp: &Pubkey,
     mints: &[Pubkey; 5],
     programs: &[Pubkey; 5],
-    rates: [u128; 7],
+    rates: [u128; 5],
     burn_bps: u16,
     lp_bps: u16,
     redeem_fee_bps: u16,
@@ -257,6 +257,7 @@ pub fn vault_addresses(sharp: &Pubkey, mints: &[Pubkey; 5], programs: &[Pubkey; 
     let mut v = vec![vault, ata(&vault, &WSOL, &TOK), TOK, T22, SYSTEM, sharp_vault::SWAP_PROGRAM_ID, WSOL, *sharp, ata(&vault, sharp, &TOK)];
     v.push(ata(&lp, sharp, &TOK));
     v.push(ata(&lp, &WSOL, &TOK));
+    v.push(pool_keys(sharp, &Pubkey::default()).pool);
     for i in 0..5 {
         v.push(ata(&vault, &mints[i], &programs[i]));
         v.push(mints[i]);
@@ -313,18 +314,62 @@ pub fn pool_math(sharp_raw: u64, lamports: u64) -> (u128, u128) {
     (sqrt_price, l.try_into().expect("liquidity out of range"))
 }
 
+/// Highest opening fee the tool will build (5%).
+pub const MAX_OPEN_FEE_BPS: u16 = 500;
+pub const MIN_POOL_FEE_BPS: u16 = 10;
+pub const MIN_OPEN_DECAY_SECS: u64 = 60;
+pub const MAX_OPEN_DECAY_SECS: u64 = 86_400;
+
+/// The pool's fee schedule: (cliff fee numerator of 1e9, number of periods, seconds
+/// per period, reduction per period). The fee starts at `open_fee_bps` and steps down
+/// one basis point at a time until it reaches `fee_bps`, where it stays. With
+/// `open_fee_bps == fee_bps` (or `decay_secs == 0`) the fee is flat from the start.
+pub fn fee_schedule(fee_bps: u16, open_fee_bps: u16, decay_secs: u64) -> Result<(u64, u16, u64, u64), String> {
+    if !(MIN_POOL_FEE_BPS..=MAX_OPEN_FEE_BPS).contains(&fee_bps) {
+        return Err(format!("POOL_FEE_BPS must be {MIN_POOL_FEE_BPS} to {MAX_OPEN_FEE_BPS}"));
+    }
+    if open_fee_bps > MAX_OPEN_FEE_BPS {
+        return Err(format!("OPEN_FEE_BPS must be at most {MAX_OPEN_FEE_BPS} (5%)"));
+    }
+    if open_fee_bps < fee_bps {
+        return Err("OPEN_FEE_BPS must not be below POOL_FEE_BPS".into());
+    }
+    let steps = (open_fee_bps - fee_bps) as u64;
+    if steps == 0 || decay_secs == 0 {
+        return Ok((fee_bps as u64 * 100_000, 0, 0, 0));
+    }
+    if !(MIN_OPEN_DECAY_SECS..=MAX_OPEN_DECAY_SECS).contains(&decay_secs) || decay_secs < steps {
+        return Err(format!("OPEN_FEE_DECAY_SECONDS must be {MIN_OPEN_DECAY_SECS} to {MAX_OPEN_DECAY_SECS} and at least one second per basis point"));
+    }
+    Ok((open_fee_bps as u64 * 100_000, steps as u16, decay_secs / steps, 100_000))
+}
+
 /// Create the SHARP/SOL pool on Meteora DAMM v2 and seed it, in one transaction.
-/// Full range, flat fee, fees collected in SOL only. The position NFT goes to the payer.
-pub fn pool_ixs(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sharp_raw: u64, lamports: u64, fee_bps: u16) -> (Vec<Instruction>, u128) {
+/// Full range, fees collected in SOL only, trading open at once. The fee starts at
+/// `open_fee_bps` and steps down to `fee_bps` over about `decay_secs` (see
+/// `fee_schedule`). The position NFT goes to the payer; `lock_and_hand_ixs` (same
+/// transaction at launch) locks the position and hands the NFT to the vault's lp address.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_ixs(
+    payer: &Pubkey,
+    sharp: &Pubkey,
+    nft_mint: &Pubkey,
+    sharp_raw: u64,
+    lamports: u64,
+    fee_bps: u16,
+    open_fee_bps: u16,
+    decay_secs: u64,
+) -> Result<(Vec<Instruction>, u128), String> {
     let k = pool_keys(sharp, nft_mint);
     let (sqrt_price, liquidity) = pool_math(sharp_raw, lamports);
     let wsol = ata(payer, &WSOL, &TOK);
+    let (cliff, periods, period_secs, reduction) = fee_schedule(fee_bps, open_fee_bps, decay_secs)?;
     let mut d = vec![20, 161, 241, 24, 189, 221, 180, 2];
-    // pool_fees.base_fee: flat fee, no schedule.
-    d.extend_from_slice(&(fee_bps as u64 * 100_000).to_le_bytes()); // of 1e9
-    d.extend_from_slice(&0u16.to_le_bytes());
-    d.extend_from_slice(&0u64.to_le_bytes());
-    d.extend_from_slice(&0u64.to_le_bytes());
+    // pool_fees.base_fee: time schedule, linear (mode 0).
+    d.extend_from_slice(&cliff.to_le_bytes()); // of 1e9
+    d.extend_from_slice(&periods.to_le_bytes());
+    d.extend_from_slice(&period_secs.to_le_bytes());
+    d.extend_from_slice(&reduction.to_le_bytes());
     d.push(0);
     d.extend_from_slice(&0u16.to_le_bytes()); // compounding_fee_bps
     d.push(0); // padding
@@ -334,7 +379,7 @@ pub fn pool_ixs(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sharp_raw: u6
     d.push(0); // no alpha vault
     d.extend_from_slice(&liquidity.to_le_bytes());
     d.extend_from_slice(&sqrt_price.to_le_bytes());
-    d.push(0); // activation by slot
+    d.push(1); // activation type: timestamp, so the schedule's periods are seconds
     d.push(1); // collect fee mode: OnlyB (SOL)
     d.push(0); // activate now
     let init = Instruction::new_with_bytes(
@@ -367,10 +412,152 @@ pub fn pool_ixs(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sharp_raw: u6
         solana_system_interface::instruction::transfer(payer, &wsol, lamports),
         spl_token_interface::instruction::sync_native(&TOK, &wsol).unwrap(),
         init,
-        // Unwrap whatever was not needed (rounding dust) back to the payer.
+        // Unwrap whatever was not needed (rounding dust) back to the payer. If the
+        // payer already had wrapped SOL, that is unwrapped to the payer as well.
         spl_token_interface::instruction::close_account(&TOK, &wsol, payer, payer, &[]).unwrap(),
     ];
-    (ixs, liquidity)
+    Ok((ixs, liquidity))
+}
+
+/// The launch transaction: create and seed the pool, lock the position for good and
+/// hand its NFT to the vault's lp address, all or nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pool_ixs(
+    payer: &Pubkey,
+    sharp: &Pubkey,
+    nft_mint: &Pubkey,
+    sharp_raw: u64,
+    lamports: u64,
+    fee_bps: u16,
+    open_fee_bps: u16,
+    decay_secs: u64,
+) -> Result<(Vec<Instruction>, u128), String> {
+    let (mut ixs, liquidity) = pool_ixs(payer, sharp, nft_mint, sharp_raw, lamports, fee_bps, open_fee_bps, decay_secs)?;
+    let close = ixs.pop().unwrap();
+    ixs.extend(lock_and_hand_ixs(payer, sharp, nft_mint, liquidity));
+    ixs.push(close);
+    Ok((ixs, liquidity))
+}
+
+/// Where the launch position's NFT lives after the hand-over: a Token-2022 account
+/// owned by the vault's lp address.
+pub fn handed_nft_account(sharp: &Pubkey, nft_mint: &Pubkey) -> Pubkey {
+    ata(&lp_pda(sharp), nft_mint, &T22)
+}
+
+/// Lock the launch position for good and hand its NFT to the vault's lp address, so
+/// that no wallet key is needed to collect its fees afterwards (`claim_lp_fees` does it
+/// for anyone). Goes in the same transaction as the pool creation.
+pub fn lock_and_hand_ixs(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, liquidity: u128) -> Vec<Instruction> {
+    let k = pool_keys(sharp, nft_mint);
+    let lp = lp_pda(sharp);
+    let to = handed_nft_account(sharp, nft_mint);
+    let mut d = vec![12u8]; // TransferChecked
+    d.extend_from_slice(&1u64.to_le_bytes());
+    d.push(0);
+    vec![
+        lock_ix(payer, sharp, nft_mint, liquidity),
+        create_associated_token_account_idempotent(payer, &lp, nft_mint, &T22),
+        Instruction::new_with_bytes(
+            T22,
+            &d,
+            vec![
+                AccountMeta::new(k.nft_account, false),
+                AccountMeta::new_readonly(*nft_mint, false),
+                AccountMeta::new(to, false),
+                AccountMeta::new_readonly(*payer, true),
+            ],
+        ),
+    ]
+}
+
+/// What the scripts read from the pool account.
+pub struct PoolInfo {
+    pub cliff_fee_numerator: u64,
+    pub periods: u16,
+    pub period_secs: u64,
+    pub reduction: u64,
+    pub protocol_fee_percent: u8,
+    pub liquidity: u128,
+    pub sqrt_price: u128,
+    pub activation_point: u64,
+    pub activation_type: u8,
+    pub status: u8,
+    pub collect_fee_mode: u8,
+    pub locked_liquidity: u128,
+    pub creator: Pubkey,
+}
+
+pub fn parse_pool(data: &[u8]) -> Option<PoolInfo> {
+    if data.len() < 680 {
+        return None;
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+    let u128_at = |o: usize| u128::from_le_bytes(data[o..o + 16].try_into().unwrap());
+    Some(PoolInfo {
+        cliff_fee_numerator: u64_at(8),
+        periods: u16::from_le_bytes(data[22..24].try_into().unwrap()),
+        period_secs: u64_at(24),
+        reduction: u64_at(32),
+        protocol_fee_percent: data[48],
+        liquidity: u128_at(sharp_vault::POOL_LIQUIDITY_OFFSET),
+        sqrt_price: u128_at(POOL_SQRT_PRICE_OFFSET),
+        activation_point: u64_at(472),
+        activation_type: data[480],
+        status: data[481],
+        collect_fee_mode: data[484],
+        locked_liquidity: u128_at(552),
+        creator: Pubkey::new_from_array(data[648..680].try_into().unwrap()),
+    })
+}
+
+impl PoolInfo {
+    /// The base fee right now, as a numerator of 1e9 (the same sum the pool program does).
+    pub fn fee_numerator_at(&self, now: u64) -> u64 {
+        if self.period_secs == 0 {
+            return self.cliff_fee_numerator;
+        }
+        let passed = (now.saturating_sub(self.activation_point) / self.period_secs).min(self.periods as u64);
+        self.cliff_fee_numerator.saturating_sub(passed * self.reduction)
+    }
+    /// The fee once the schedule has run out.
+    pub fn final_fee_numerator(&self) -> u64 {
+        self.cliff_fee_numerator.saturating_sub(self.periods as u64 * self.reduction)
+    }
+    /// Lamports in the pool at its current price.
+    pub fn sol_depth(&self) -> u128 {
+        sharp_vault::mul_shr128(self.liquidity, self.sqrt_price)
+    }
+    /// Largest burn or liquidity slot crank the vault accepts right now.
+    pub fn crank_cap(&self) -> u64 {
+        (self.sol_depth() * sharp_vault::POOL_CRANK_CAP_BPS / 10_000).min(u64::MAX as u128) as u64
+    }
+    /// SHARP base units per lamport (times RATE_SCALE) at the pool price, and the
+    /// lowest rate the vault accepts for a burn or liquidity slot crank at that price.
+    pub fn rate_and_floor(&self) -> Option<(u128, u128)> {
+        let r = sharp_vault::pool_rate(self.sqrt_price).ok()?;
+        Some((r, sharp_vault::scale(r, 10_000 - sharp_vault::POOL_TOLERANCE_BPS)))
+    }
+    /// Largest `lp_add` the vault accepts right now.
+    pub fn lp_add_cap(&self) -> u128 {
+        self.liquidity / 10_000 * sharp_vault::LP_ADD_CAP_BPS
+    }
+}
+
+/// The pool a position account belongs to.
+pub fn position_pool(data: &[u8]) -> Option<Pubkey> {
+    Some(Pubkey::new_from_array(data.get(8..40)?.try_into().ok()?))
+}
+
+/// Lowest rate a stock leg crank may pay at time `now`.
+pub fn leg_floor(v: &sharp_vault::Vault, leg: usize, now: i64) -> u128 {
+    sharp_vault::floor_of(sharp_vault::decayed_rate(v.ref_rate[leg], v.ref_time[leg], now))
+}
+
+/// Smallest whole output that meets `rate` for `amount_in` lamports.
+pub fn min_out_at(rate: u128, amount_in: u64) -> u64 {
+    let n = rate * amount_in as u128;
+    n.div_ceil(sharp_vault::RATE_SCALE).min(u64::MAX as u128) as u64
 }
 
 /// (fee_b_pending, unlocked, vested, permanently locked) from a position account.
@@ -473,6 +660,16 @@ pub fn lp_add_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, liquidity: 
 
 /// The vault's `claim_lp_fees`: the lp position's fees go into the vault as SOL.
 pub fn claim_lp_fees_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> Instruction {
+    let nft_account = pool_keys(sharp, nft_mint).nft_account;
+    claim_fees_with(caller, sharp, nft_mint, nft_account)
+}
+
+/// The same for the launch position, whose NFT was handed to the lp address at launch.
+pub fn claim_launch_fees_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> Instruction {
+    claim_fees_with(caller, sharp, nft_mint, handed_nft_account(sharp, nft_mint))
+}
+
+fn claim_fees_with(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, nft_account: Pubkey) -> Instruction {
     let k = pool_keys(sharp, nft_mint);
     let lp = lp_pda(sharp);
     Instruction::new_with_bytes(
@@ -485,7 +682,7 @@ pub fn claim_lp_fees_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> I
             fee_account: fee_pda(sharp),
             pool: k.pool,
             position: k.position,
-            position_nft_account: k.nft_account,
+            position_nft_account: nft_account,
             lp_sharp: ata(&lp, sharp, &TOK),
             token_a_vault: k.vault_a,
             token_b_vault: k.vault_b,
@@ -503,7 +700,9 @@ pub fn claim_lp_fees_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> I
 
 // ---------------------------------------------------------------- 4. collect
 
-/// Claim the position's fees (all in SOL) and send them straight to the vault.
+/// Not used at launch any more (the launch position's NFT is handed to the lp address
+/// and `claim_launch_fees_ix` collects for anyone). Kept for a position whose NFT still
+/// sits with a wallet: claim its fees (all in SOL) and send them straight to the vault.
 /// The fees land in the payer's wrapped SOL account, which is then closed with the
 /// vault as the destination, so the SOL never rests in the payer's wallet. The payer's
 /// wrapped SOL account must not exist beforehand (the script checks).
@@ -575,7 +774,9 @@ pub fn swap_ix(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sol_in: bool, 
 /// swap-instructions API, or the mock in tests). `slot` 0..4 buys a leg, 5 is the buy
 /// and burn, 6 is the liquidity slot (the swap must deliver SHARP to the lp address's
 /// SHARP account). The vault is the swap's authority; the program signs for it, so the
-/// signer flag is cleared here.
+/// signer flag is cleared here. Refused: a swap that names any other signer, or that
+/// names the cranker's wallet at all. The cranker pays the transaction fee and nothing
+/// in the swap may reach its accounts.
 #[allow(clippy::too_many_arguments)]
 pub fn crank_ix(
     cranker: &Pubkey,
@@ -588,8 +789,16 @@ pub fn crank_ix(
     swap_program: &Pubkey,
     swap_accounts: &[AccountMeta],
     swap_data: Vec<u8>,
-) -> Instruction {
+) -> Result<Instruction, String> {
     let vault = vault_pda(sharp);
+    for m in swap_accounts {
+        if m.is_signer && m.pubkey != vault {
+            return Err(format!("the swap names {} as a signer; only the vault may sign", m.pubkey));
+        }
+        if m.pubkey == *cranker {
+            return Err("the swap names the cranker's own wallet; refused".into());
+        }
+    }
     let mut metas = sharp_vault::accounts::Crank {
         cranker: *cranker,
         vault,
@@ -611,16 +820,15 @@ pub fn crank_ix(
         metas.push(AccountMeta::new(ata(&lp, sharp, &TOK), false));
         metas.push(AccountMeta::new(ata(&lp, &WSOL, &TOK), false));
     }
-    metas.extend(swap_accounts.iter().map(|m| AccountMeta {
-        pubkey: m.pubkey,
-        is_signer: m.is_signer && m.pubkey != vault,
-        is_writable: m.is_writable,
-    }));
-    Instruction::new_with_bytes(
+    if slot == 5 || slot == 6 {
+        metas.push(AccountMeta::new_readonly(pool_keys(sharp, &Pubkey::default()).pool, false));
+    }
+    metas.extend(swap_accounts.iter().map(|m| AccountMeta { pubkey: m.pubkey, is_signer: false, is_writable: m.is_writable }));
+    Ok(Instruction::new_with_bytes(
         sharp_vault::id(),
         &sharp_vault::instruction::Crank { leg: slot, amount_in, min_out, swap_data }.data(),
         metas,
-    )
+    ))
 }
 
 /// Pulls the swap instruction out of a Jupiter swap-instructions response.
@@ -656,10 +864,15 @@ pub fn rate_from_quote(in_lamports: u64, out_units: u64) -> u128 {
     out_units as u128 * sharp_vault::RATE_SCALE / in_lamports as u128
 }
 
+pub const USDC: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+pub const USDT: Pubkey = pubkey!("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
+
 /// Jupiter's setup instructions that only create token accounts (for a route's
 /// in-between token, owned by the vault). The vault cannot pay for them, so the
-/// cranker does. Anything else in the setup list is dropped.
-pub fn parse_jupiter_setup(json: &serde_json::Value, cranker: &Pubkey) -> Vec<Instruction> {
+/// cranker does, and only for accounts owned by `owner` (the vault) of a mint in
+/// `mints` under one of the two token programs. Anything else in the setup list is
+/// dropped, so the API cannot make the cranker pay rent for accounts of its choosing.
+pub fn parse_jupiter_setup(json: &serde_json::Value, cranker: &Pubkey, owner: &Pubkey, mints: &[Pubkey]) -> Vec<Instruction> {
     let ata_program = spl_associated_token_account_interface::program::id();
     let mut out = vec![];
     for ix in json["setupInstructions"].as_array().cloned().unwrap_or_default() {
@@ -672,6 +885,9 @@ pub fn parse_jupiter_setup(json: &serde_json::Value, cranker: &Pubkey) -> Vec<In
             continue;
         }
         // keys: payer, account, owner, mint, system program, token program
+        if keys[2] != *owner || !mints.contains(&keys[3]) || (keys[5] != TOK && keys[5] != T22) {
+            continue;
+        }
         out.push(create_associated_token_account_idempotent(cranker, &keys[2], &keys[3], &keys[5]));
     }
     out

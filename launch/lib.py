@@ -32,6 +32,20 @@ def main():
     elif cmd == "acct":  # -> OWNER LAMPORTS DATA_B64, or MISSING
         v = acct(a[0])
         print("MISSING" if v is None else f"{v[0]} {v[1]} {v[2] or '-'}")
+    elif cmd == "genesis":
+        print(rpc("getGenesisHash", []))
+    elif cmd == "slot":
+        print(rpc("getSlot", [{"commitment": "confirmed"}]))
+    elif cmd == "now":  # the cluster's own clock (what the vault program sees), not this Mac's
+        slot = rpc("getSlot", [{"commitment": "confirmed"}])
+        print(rpc("getBlockTime", [slot]) or int(time.time()) - 30)
+    elif cmd == "sig":  # signature of a signed base64 transaction, without sending it
+        raw = base64.b64decode(a[0])[1:65]
+        n, out = int.from_bytes(raw, "big"), ""
+        while n:
+            n, r = divmod(n, 58)
+            out = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[r] + out
+        print("1" * (len(raw) - len(raw.lstrip(b"\0"))) + out)
     elif cmd == "rent":
         print(rpc("getMinimumBalanceForRentExemption", [int(a[0])]))
     elif cmd == "balance":

@@ -16,3 +16,4 @@ launch/state.env
 *.pw
 .env*
 .DS_Store
+launch/cranker.json

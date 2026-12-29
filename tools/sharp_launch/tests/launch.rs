@@ -29,7 +29,7 @@ const AMM_SO: &[u8] = include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../t
 
 const SOL: u64 = 1_000_000_000;
 const DECIMALS: u8 = 6;
-const SUPPLY: u64 = 1_000_000_000 * 1_000_000;
+const SUPPLY: u64 = 100_000_000 * 1_000_000;
 const NAME: &str = "SHARP";
 const SYMBOL: &str = "SHARP";
 const URI: &str = "https://investwithmeh.io/sharp-v2-token.json";
@@ -48,6 +48,14 @@ fn send(svm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair]) -> TxResul
     let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), signers).unwrap();
     assert!(bincode::serialize(&tx).unwrap().len() <= 1232, "transaction too large");
     svm.send_transaction(tx)
+}
+/// Move past the pool-slot cooldown without moving the clock.
+fn skip(svm: &mut LiteSVM) {
+    let c = svm.get_sysvar::<solana_clock::Clock>();
+    svm.warp_to_slot(c.slot + sharp_vault::POOL_COOLDOWN_SLOTS);
+    let mut d = svm.get_sysvar::<solana_clock::Clock>();
+    d.unix_timestamp = c.unix_timestamp;
+    svm.set_sysvar(&d);
 }
 fn balance(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
     svm.get_account(token_account).map(|a| u64::from_le_bytes(a.data[64..72].try_into().unwrap())).unwrap_or(0)
@@ -72,6 +80,11 @@ fn base() -> (LiteSVM, Keypair) {
     .unwrap();
     let josh = Keypair::new();
     svm.airdrop(&josh.pubkey(), 1_000 * SOL).unwrap();
+    // A live cluster's slot and clock.
+    svm.warp_to_slot(100_000);
+    let mut c = svm.get_sysvar::<solana_clock::Clock>();
+    c.unix_timestamp = 1_800_000_000;
+    svm.set_sysvar(&c);
     (svm, josh)
 }
 
@@ -155,7 +168,7 @@ fn vault_opens_with_its_token_accounts() {
     let (mut svm, josh) = base();
     let mint = launch_token(&mut svm, &josh);
     let (mints, programs) = make_legs(&mut svm, &josh);
-    let rates = [1_000_000_000_000u128; 7];
+    let rates = [1_000_000_000_000u128; 5];
     let ixs = init_ixs(&josh.pubkey(), &mint.pubkey(), &mints, &programs, rates, 3333, 3333, 150);
     assert!(tx_len(&svm, &ixs, &[&josh, &mint]) <= 1232, "init does not fit one transaction");
     send(&mut svm, &ixs, &[&josh, &mint]).expect("init");
@@ -181,33 +194,56 @@ struct Pool {
     josh: Keypair,
     mint: Keypair,
     nft: Keypair,
+    mints: [Pubkey; 5],
+    programs: [Pubkey; 5],
     liquidity: u128,
     cost: u64,
+    opened: i64,
 }
 
-/// Steps 1 and 4: token, then the pool seeded with the whole supply and 5 SOL at 1%.
-fn launch_pool() -> Pool {
+/// The launch in script order: token, vault (thirds), lp accounts, then ONE transaction
+/// that creates the pool with the whole supply and 5 SOL, locks the position for good
+/// and hands its NFT to the vault's lp address.
+fn launch_pool_with(open_fee_bps: u16, decay_secs: u64) -> Pool {
     let (mut svm, josh) = base();
     let mint = launch_token(&mut svm, &josh);
+    let sharp = mint.pubkey();
+    let (mints, programs) = make_legs(&mut svm, &josh);
+    let rates = [sharp_vault::RATE_SCALE / 10; 5];
+    send(&mut svm, &init_ixs(&josh.pubkey(), &sharp, &mints, &programs, rates, 3333, 3333, 150), &[&josh, &mint]).expect("init");
+    send(&mut svm, &lp_account_ixs(&josh.pubkey(), &sharp), &[&josh]).expect("lp accounts");
     let nft = Keypair::new();
     let before = lamports(&svm, &josh.pubkey());
-    let (ixs, liquidity) = pool_ixs(&josh.pubkey(), &mint.pubkey(), &nft.pubkey(), SUPPLY, 5 * SOL, 100);
-    if let Err(e) = send(&mut svm, &ixs, &[&josh, &nft]) {
-        panic!("pool: {:?}\n{:#?}", e.err, e.meta.logs);
+    let (ixs, liquidity) = launch_pool_ixs(&josh.pubkey(), &sharp, &nft.pubkey(), SUPPLY, 5 * SOL, 100, open_fee_bps, decay_secs).unwrap();
+    // As the launch tool sends it: with a compute limit and a priority fee.
+    let mut full = vec![compute_limit(600_000), compute_price(50_000)];
+    full.extend_from_slice(&ixs);
+    let len = tx_len(&svm, &full, &[&josh, &nft]);
+    assert!(len <= 1232, "pool + lock + hand-over is {len} bytes");
+    let opened = svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
+    match send(&mut svm, &ixs, &[&josh, &nft]) {
+        Err(e) => panic!("pool: {:?}\n{:#?}", e.err, e.meta.logs),
+        Ok(m) => println!("pool + lock + hand-over: {len} bytes, {} compute units", m.compute_units_consumed),
     }
     let cost = before - lamports(&svm, &josh.pubkey()) - 5 * SOL;
-    Pool { svm, josh, mint, nft, liquidity, cost }
+    Pool { svm, josh, mint, nft, mints, programs, liquidity, cost, opened }
+}
+fn launch_pool() -> Pool {
+    launch_pool_with(100, 0)
 }
 
 impl Pool {
     fn keys(&self) -> PoolKeys {
         pool_keys(&self.mint.pubkey(), &self.nft.pubkey())
     }
+    fn info(&self) -> PoolInfo {
+        parse_pool(&self.svm.get_account(&self.keys().pool).unwrap().data).unwrap()
+    }
     fn position(&self) -> (u64, u128, u128, u128) {
         parse_position(&self.svm.get_account(&self.keys().position).unwrap().data).unwrap()
     }
-    /// A stranger buys SHARP with `sol_in` lamports, then sells it all back.
-    fn trade(&mut self, sol_in: u64) {
+    /// A stranger buys SHARP with `sol_in` lamports. Returns the buyer and what they got.
+    fn buy(&mut self, sol_in: u64) -> (Keypair, u64) {
         let t = Keypair::new();
         self.svm.airdrop(&t.pubkey(), sol_in + SOL).unwrap();
         let (sharp, w) = (self.mint.pubkey(), ata(&t.pubkey(), &WSOL, &TOK));
@@ -223,19 +259,33 @@ impl Pool {
         }
         let got = balance(&self.svm, &ata(&t.pubkey(), &sharp, &TOK));
         assert!(got > 0);
-        let sell = swap_ix(&t.pubkey(), &sharp, &self.nft.pubkey(), false, got);
+        (t, got)
+    }
+    /// A stranger buys SHARP with `sol_in` lamports, then sells it all back.
+    fn trade(&mut self, sol_in: u64) {
+        let (t, got) = self.buy(sol_in);
+        let sell = swap_ix(&t.pubkey(), &self.mint.pubkey(), &self.nft.pubkey(), false, got);
         if let Err(e) = send(&mut self.svm, &[sell], &[&t]) {
             panic!("sell: {:?}\n{:#?}", e.err, e.meta.logs);
         }
     }
-    fn collect(&mut self) -> TxResult {
-        let ixs = collect_ixs(&self.josh.pubkey(), &self.mint.pubkey(), &self.nft.pubkey());
-        send(&mut self.svm, &ixs, &[&self.josh])
+    /// Anyone collects the launch position's fees into the vault. Returns what the vault got.
+    fn collect(&mut self) -> u64 {
+        let vault = vault_pda(&self.mint.pubkey());
+        let before = lamports(&self.svm, &vault);
+        let caller = Keypair::new();
+        self.svm.airdrop(&caller.pubkey(), SOL).unwrap();
+        let ix = claim_launch_fees_ix(&caller.pubkey(), &self.mint.pubkey(), &self.nft.pubkey());
+        if let Err(e) = send(&mut self.svm, &[ix], &[&caller]) {
+            panic!("collect: {:?}\n{:#?}", e.err, e.meta.logs);
+        }
+        assert!(SOL - lamports(&self.svm, &caller.pubkey()) <= 10_000, "the caller pays the transaction fee only");
+        lamports(&self.svm, &vault) - before
     }
 }
 
 #[test]
-fn pool_is_created_and_seeded_with_everything() {
+fn pool_is_created_seeded_locked_and_handed_over_in_one_transaction() {
     let p = launch_pool();
     let k = p.keys();
     println!("pool creation cost beyond the seed: {} lamports", p.cost);
@@ -248,109 +298,165 @@ fn pool_is_created_and_seeded_with_everything() {
     assert!(sol <= 5 * SOL && sol >= 5 * SOL - 5_000, "sol in pool {sol}");
     // The temporary wrapped SOL account is gone again.
     assert!(p.svm.get_account(&ata(&p.josh.pubkey(), &WSOL, &TOK)).map(|a| a.lamports == 0).unwrap_or(true));
+    // All of the position is permanently locked.
     let (_, unlocked, vested, locked) = p.position();
-    assert_eq!((unlocked, vested, locked), (p.liquidity, 0, 0));
-    // The position NFT sits in the launch wallet's name.
-    let nft = p.svm.get_account(&k.nft_account).unwrap();
-    assert_eq!(&nft.data[32..64], p.josh.pubkey().as_ref());
+    assert_eq!((unlocked, vested, locked), (0, 0, p.liquidity));
+    // The position NFT sits in an account owned by the vault's lp address, not the launch wallet.
+    let handed = p.svm.get_account(&handed_nft_account(&p.mint.pubkey(), &p.nft.pubkey())).unwrap();
+    assert_eq!(&handed.data[32..64], lp_pda(&p.mint.pubkey()).as_ref());
+    assert_eq!(u64::from_le_bytes(handed.data[64..72].try_into().unwrap()), 1);
+    assert_eq!(balance(&p.svm, &k.nft_account), 0);
+
+    // What the scripts read from the pool account matches the real program's layout.
+    let i = p.info();
+    let (sqrt_price, liquidity) = pool_math(SUPPLY, 5 * SOL);
+    assert_eq!((i.liquidity, i.locked_liquidity, i.sqrt_price), (liquidity, liquidity, sqrt_price));
+    assert_eq!(i.creator, p.josh.pubkey());
+    assert_eq!((i.collect_fee_mode, i.activation_type, i.status, i.protocol_fee_percent), (1, 1, 0, 20));
+    assert_eq!(i.activation_point as i64, p.opened);
+    assert_eq!((i.cliff_fee_numerator, i.periods, i.final_fee_numerator()), (10_000_000, 0, 10_000_000));
+    let depth = i.sol_depth() as u64;
+    assert!(depth <= 5 * SOL && depth >= 5 * SOL - 5_000, "depth {depth}");
+    assert_eq!(i.crank_cap(), depth / 400);
+    let data = p.svm.get_account(&k.pool).unwrap().data;
+    assert_eq!(&data[168..200], p.mint.pubkey().as_ref());
+    assert_eq!(&data[200..232], WSOL.as_ref());
+    assert_eq!(position_pool(&p.svm.get_account(&k.position).unwrap().data), Some(k.pool));
+    assert_eq!(sharp_vault::Vault::try_deserialize(&mut &p.svm.get_account(&vault_pda(&p.mint.pubkey())).unwrap().data[..]).unwrap().pool, k.pool);
 }
 
 #[test]
-fn fees_are_collected_in_sol_and_go_straight_to_the_vault() {
+fn fees_are_collected_in_sol_by_anyone_and_go_straight_to_the_vault() {
     let mut p = launch_pool();
-    let vault = vault_pda(&p.mint.pubkey());
     p.trade(2 * SOL);
-    let (fee_b, ..) = p.position();
-    let _ = fee_b;
-    let (josh_before, vault_before) = (lamports(&p.svm, &p.josh.pubkey()), lamports(&p.svm, &vault));
-    let sharp_before = balance(&p.svm, &ata(&p.josh.pubkey(), &p.mint.pubkey(), &TOK));
-    if let Err(e) = p.collect() {
-        panic!("collect: {:?}\n{:#?}", e.err, e.meta.logs);
-    }
-    let got = lamports(&p.svm, &vault) - vault_before;
+    let sharp_before = balance(&p.svm, &ata(&lp_pda(&p.mint.pubkey()), &p.mint.pubkey(), &TOK));
+    let got = p.collect();
     println!("fees to the vault from 2 SOL in and back out at 1%: {got} lamports");
-    // Two trades of about 2 SOL at 1%, LP keeps 80%: about 0.032 SOL (plus the account rent).
-    assert!(got > 30_000_000 && got < 40_000_000, "vault received {got}");
-    // No fee is paid in SHARP, and the collector's own SOL only went down (fees, rent).
-    assert_eq!(balance(&p.svm, &ata(&p.josh.pubkey(), &p.mint.pubkey(), &TOK)), sharp_before);
-    assert!(lamports(&p.svm, &p.josh.pubkey()) < josh_before);
-    assert!(p.svm.get_account(&ata(&p.josh.pubkey(), &WSOL, &TOK)).map(|a| a.lamports == 0).unwrap_or(true));
+    // Two trades of about 2 SOL at 1%, the position keeps 80%: about 0.032 SOL.
+    assert!(got > 30_000_000 && got < 33_000_000, "vault received {got}");
+    // No fee is paid in SHARP; the temporary account is closed; a second claim finds nothing.
+    assert_eq!(balance(&p.svm, &ata(&lp_pda(&p.mint.pubkey()), &p.mint.pubkey(), &TOK)), sharp_before);
+    assert!(p.svm.get_account(&fee_pda(&p.mint.pubkey())).map(|a| a.lamports == 0).unwrap_or(true));
+    assert_eq!(p.collect(), 0);
 }
 
 #[test]
-fn only_the_position_holder_can_collect() {
+fn no_wallet_key_can_take_the_launch_fees_or_the_position() {
     let mut p = launch_pool();
     p.trade(SOL);
-    let thief = Keypair::new();
-    p.svm.airdrop(&thief.pubkey(), SOL).unwrap();
-    let mut ixs = collect_ixs(&p.josh.pubkey(), &p.mint.pubkey(), &p.nft.pubkey());
-    // Same claim, but signed by someone else and paid to their accounts.
     let k = p.keys();
-    let c = &mut ixs[2];
-    c.accounts[3].pubkey = ata(&thief.pubkey(), &p.mint.pubkey(), &TOK);
-    c.accounts[4].pubkey = ata(&thief.pubkey(), &WSOL, &TOK);
-    c.accounts[10].pubkey = thief.pubkey();
-    assert_eq!(c.accounts[9].pubkey, k.nft_account);
-    let pre = vec![
-        spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&thief.pubkey(), &thief.pubkey(), &WSOL, &TOK),
-        spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&thief.pubkey(), &thief.pubkey(), &p.mint.pubkey(), &TOK),
-        ixs[2].clone(),
-    ];
-    assert!(send(&mut p.svm, &pre, &[&thief]).is_err());
+    let sharp = p.mint.pubkey();
+    let handed = handed_nft_account(&sharp, &p.nft.pubkey());
+    // The launch wallet no longer holds the NFT: its old claim path is dead.
+    let ixs = collect_ixs(&p.josh.pubkey(), &sharp, &p.nft.pubkey());
+    assert!(send(&mut p.svm, &ixs, &[&p.josh]).is_err());
+    // Pointing the pool program's own claim at the handed account, signed by a wallet: refused.
+    for who in [p.josh.insecure_clone(), Keypair::new()] {
+        p.svm.airdrop(&who.pubkey(), SOL).unwrap();
+        let mut ixs = collect_ixs(&who.pubkey(), &sharp, &p.nft.pubkey());
+        let at = ixs.iter().position(|i| i.program_id == CP_AMM).unwrap();
+        assert_eq!(ixs[at].accounts[9].pubkey, pool_keys(&sharp, &p.nft.pubkey()).nft_account);
+        ixs[at].accounts[9].pubkey = handed;
+        assert!(send(&mut p.svm, &ixs, &[&who]).is_err());
+        // Nor can a wallet move the NFT back out.
+        let back = spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&who.pubkey(), &who.pubkey(), &p.nft.pubkey(), &T22);
+        let mut d = vec![12u8];
+        d.extend_from_slice(&1u64.to_le_bytes());
+        d.push(0);
+        let mv = Instruction::new_with_bytes(
+            T22,
+            &d,
+            vec![
+                AccountMeta::new(handed, false),
+                AccountMeta::new_readonly(p.nft.pubkey(), false),
+                AccountMeta::new(ata(&who.pubkey(), &p.nft.pubkey(), &T22), false),
+                AccountMeta::new_readonly(who.pubkey(), true),
+            ],
+        );
+        assert!(send(&mut p.svm, &[back, mv], &[&who]).is_err());
+    }
+    assert_eq!(balance(&p.svm, &handed), 1);
+    assert_eq!(k.pool, pool_keys(&sharp, &Pubkey::default()).pool);
+    // The permissionless path still pays the vault in full.
+    assert!(p.collect() > 15_000_000);
 }
 
 #[test]
 fn locked_for_good_and_fees_still_collect() {
     let mut p = launch_pool();
-    let vault = vault_pda(&p.mint.pubkey());
-    let (_, unlocked, ..) = p.position();
-    let lock = lock_ix(&p.josh.pubkey(), &p.mint.pubkey(), &p.nft.pubkey(), unlocked);
-    if let Err(e) = send(&mut p.svm, &[lock], &[&p.josh]) {
-        panic!("lock: {:?}\n{:#?}", e.err, e.meta.logs);
-    }
-    let (_, unlocked, vested, locked) = p.position();
-    assert_eq!((unlocked, vested, locked), (0, 0, p.liquidity));
-
-    // remove_all_liquidity now has nothing it may take out.
+    // remove_all_liquidity has nothing it may take out, whoever signs.
     let k = p.keys();
     let j = p.josh.pubkey();
     let w = ata(&j, &WSOL, &TOK);
     let mut d = vec![10, 51, 61, 35, 112, 105, 24, 85];
     d.extend_from_slice(&[0u8; 16]);
-    let remove = Instruction::new_with_bytes(
-        CP_AMM,
-        &d,
-        vec![
-            AccountMeta::new_readonly(CP_AMM_AUTHORITY, false),
-            AccountMeta::new(k.pool, false),
-            AccountMeta::new(k.position, false),
-            AccountMeta::new(ata(&j, &p.mint.pubkey(), &TOK), false),
-            AccountMeta::new(w, false),
-            AccountMeta::new(k.vault_a, false),
-            AccountMeta::new(k.vault_b, false),
-            AccountMeta::new_readonly(p.mint.pubkey(), false),
-            AccountMeta::new_readonly(WSOL, false),
-            AccountMeta::new_readonly(k.nft_account, false),
-            AccountMeta::new_readonly(j, true),
-            AccountMeta::new_readonly(TOK, false),
-            AccountMeta::new_readonly(TOK, false),
-            AccountMeta::new_readonly(k.event_authority, false),
-            AccountMeta::new_readonly(CP_AMM, false),
-        ],
-    );
-    let mk = spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&j, &j, &WSOL, &TOK);
-    let (a_before, b_before) = (balance(&p.svm, &k.vault_a), balance(&p.svm, &k.vault_b));
-    let _ = send(&mut p.svm, &[mk, remove], &[&p.josh]);
-    assert_eq!((balance(&p.svm, &k.vault_a), balance(&p.svm, &k.vault_b)), (a_before, b_before), "locked liquidity left the pool");
-    let close = spl_token_interface::instruction::close_account(&TOK, &w, &j, &j, &[]).unwrap();
-    let _ = send(&mut p.svm, &[close], &[&p.josh]);
-
-    p.trade(2 * SOL);
-    let before = lamports(&p.svm, &vault);
-    if let Err(e) = p.collect() {
-        panic!("collect after lock: {:?}\n{:#?}", e.err, e.meta.logs);
+    for nft_account in [k.nft_account, handed_nft_account(&p.mint.pubkey(), &p.nft.pubkey())] {
+        let remove = Instruction::new_with_bytes(
+            CP_AMM,
+            &d,
+            vec![
+                AccountMeta::new_readonly(CP_AMM_AUTHORITY, false),
+                AccountMeta::new(k.pool, false),
+                AccountMeta::new(k.position, false),
+                AccountMeta::new(ata(&j, &p.mint.pubkey(), &TOK), false),
+                AccountMeta::new(w, false),
+                AccountMeta::new(k.vault_a, false),
+                AccountMeta::new(k.vault_b, false),
+                AccountMeta::new_readonly(p.mint.pubkey(), false),
+                AccountMeta::new_readonly(WSOL, false),
+                AccountMeta::new_readonly(nft_account, false),
+                AccountMeta::new_readonly(j, true),
+                AccountMeta::new_readonly(TOK, false),
+                AccountMeta::new_readonly(TOK, false),
+                AccountMeta::new_readonly(k.event_authority, false),
+                AccountMeta::new_readonly(CP_AMM, false),
+            ],
+        );
+        let mk = spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&j, &j, &WSOL, &TOK);
+        let (a_before, b_before) = (balance(&p.svm, &k.vault_a), balance(&p.svm, &k.vault_b));
+        assert!(send(&mut p.svm, &[mk, remove], &[&p.josh]).is_err());
+        assert_eq!((balance(&p.svm, &k.vault_a), balance(&p.svm, &k.vault_b)), (a_before, b_before), "locked liquidity left the pool");
     }
-    assert!(lamports(&p.svm, &vault) - before > 30_000_000);
+    p.trade(2 * SOL);
+    assert!(p.collect() > 30_000_000);
+}
+
+/// The opening fee: 5% at the start, stepping down to the 1% base over an hour, then
+/// 1% for good. Measured on real trades against the real pool program. Of every fee,
+/// 80% goes to the locked position (and from there to the vault), 20% to Meteora.
+#[test]
+fn opening_fee_starts_at_5_percent_and_settles_at_exactly_1_percent() {
+    assert!(fee_schedule(100, 501, 3600).is_err(), "never above 5%");
+    assert!(fee_schedule(100, 50, 3600).is_err());
+    assert!(fee_schedule(100, 500, 100_000).is_err());
+    assert!(fee_schedule(100, 500, 30).is_err());
+    assert_eq!(fee_schedule(100, 500, 3600).unwrap(), (50_000_000, 400, 9, 100_000));
+    assert_eq!(fee_schedule(100, 100, 3600).unwrap(), (10_000_000, 0, 0, 0));
+
+    let mut p = launch_pool_with(500, 3600);
+    let i = p.info();
+    assert_eq!((i.cliff_fee_numerator, i.periods, i.period_secs, i.reduction), (50_000_000, 400, 9, 100_000));
+    assert_eq!((i.final_fee_numerator(), i.protocol_fee_percent, i.activation_type, i.collect_fee_mode), (10_000_000, 20, 1, 1));
+    assert_eq!(i.activation_point as i64, p.opened);
+    let pool = p.keys().pool;
+    let protocol_fee = |p: &Pool| u64::from_le_bytes(p.svm.get_account(&pool).unwrap().data[400..408].try_into().unwrap());
+    for (secs, fee_bps) in [(0i64, 500u64), (900, 400), (1800, 300), (3599, 101), (3600, 100), (36_000, 100), (10 * 365 * 86_400, 100)] {
+        let mut c = p.svm.get_sysvar::<solana_clock::Clock>();
+        c.unix_timestamp = p.opened + secs;
+        p.svm.set_sysvar(&c);
+        assert_eq!(i.fee_numerator_at((p.opened + secs) as u64), fee_bps * 100_000);
+        let before = protocol_fee(&p);
+        p.buy(SOL);
+        let to_meteora = protocol_fee(&p) - before;
+        let to_vault = p.collect();
+        println!("opening fee: +{secs}s a 1 SOL buy pays {} lamports: {to_vault} to the vault, {to_meteora} to Meteora", to_vault + to_meteora);
+        let fee = SOL / 10_000 * fee_bps;
+        assert!((to_vault + to_meteora).abs_diff(fee) <= 2, "fee {} at +{secs}s, expected {fee}", to_vault + to_meteora);
+        assert!(to_meteora.abs_diff(fee / 5) <= 2 && to_vault.abs_diff(fee / 5 * 4) <= 2);
+    }
+    // The schedule in the pool account never changed.
+    let j = p.info();
+    assert_eq!((j.cliff_fee_numerator, j.periods, j.period_secs, j.reduction), (50_000_000, 400, 9, 100_000));
 }
 
 #[test]
@@ -360,7 +466,7 @@ fn crank_through_the_builder_with_a_lookup_table() {
     let sharp = mint.pubkey();
     let (mints, programs) = make_legs(&mut svm, &josh);
     let rate = sharp_vault::RATE_SCALE / 10;
-    send(&mut svm, &init_ixs(&josh.pubkey(), &sharp, &mints, &programs, [rate; 7], 0, 0, 150), &[&josh, &mint]).expect("init");
+    send(&mut svm, &init_ixs(&josh.pubkey(), &sharp, &mints, &programs, [rate; 5], 0, 0, 150), &[&josh, &mint]).expect("init");
     let vault = vault_pda(&sharp);
     send(&mut svm, &[solana_system_interface::instruction::transfer(&josh.pubkey(), &vault, SOL)], &[&josh]).unwrap();
 
@@ -373,6 +479,9 @@ fn crank_through_the_builder_with_a_lookup_table() {
     let amount = SOL / 5;
     let out = (amount as u128 * rate / sharp_vault::RATE_SCALE) as u64;
     // What Jupiter's swap-instructions response looks like, with the mock as the program.
+    let cranker = Keypair::new();
+    svm.airdrop(&cranker.pubkey(), SOL).unwrap();
+    let stranger = Keypair::new().pubkey();
     let accounts: Vec<serde_json::Value> = [
         (vault, true, false),
         (pool, false, false),
@@ -389,7 +498,20 @@ fn crank_through_the_builder_with_a_lookup_table() {
     .map(|(k, s, w)| serde_json::json!({"pubkey": k.to_string(), "isSigner": s, "isWritable": w}))
     .collect();
     use base64::Engine;
+    let ata_program = spl_associated_token_account_interface::program::id().to_string();
+    let setup = |owner: &Pubkey, mint: &Pubkey, program: &Pubkey, ix_program: &str| {
+        let keys = [stranger, ata(owner, mint, program), *owner, *mint, SYSTEM, *program];
+        let accts: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"pubkey": k.to_string(), "isSigner": false, "isWritable": true})).collect();
+        serde_json::json!({"programId": ix_program, "accounts": accts, "data": "AQ=="})
+    };
     let json = serde_json::json!({
+        "setupInstructions": [
+            setup(&vault, &USDC, &TOK, &ata_program),              // kept: the vault's own account of an allowed mint
+            setup(&stranger, &USDC, &TOK, &ata_program),           // someone else's account
+            setup(&vault, &stranger, &TOK, &ata_program),          // a mint that is not on the list
+            setup(&vault, &USDC, &stranger, &ata_program),         // not a token program
+            setup(&vault, &USDC, &TOK, &SYSTEM.to_string()),       // not the token account program
+        ],
         "swapInstruction": {
             "programId": mock_swap::id().to_string(),
             "accounts": accounts,
@@ -399,10 +521,24 @@ fn crank_through_the_builder_with_a_lookup_table() {
     });
     let (program, metas, data, tables) = parse_jupiter_swap(&json).unwrap();
     assert!(tables.is_empty());
+    // Setup: the cranker pays rent only for the vault's own accounts of listed mints.
+    let allowed = [WSOL, sharp, USDC, USDT, mints[0]];
+    let pre = parse_jupiter_setup(&json, &cranker.pubkey(), &vault, &allowed);
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0].accounts[0].pubkey, cranker.pubkey());
+    assert_eq!((pre[0].accounts[2].pubkey, pre[0].accounts[3].pubkey), (vault, USDC));
 
-    // The vault's own lookup table, made and frozen by the launch wallet.
+    // The builder refuses a swap that names another signer, or the cranker's wallet.
+    let mut bad = metas.clone();
+    bad.push(AccountMeta::new_readonly(stranger, true));
+    assert!(crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, 0, amount, out, &program, &bad, data.clone()).is_err());
+    let mut bad = metas.clone();
+    bad.push(AccountMeta::new(cranker.pubkey(), false));
+    assert!(crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, 0, amount, out, &program, &bad, data.clone()).is_err());
+
     // The vault's own lookup table (made with the solana CLI at launch; written directly here).
     let addresses = vault_addresses(&sharp, &mints, &programs);
+    assert!(addresses.contains(&pool_keys(&sharp, &Pubkey::default()).pool));
     let table = Keypair::new().pubkey();
     let mut d = vec![0u8; 56];
     d[0] = 1;
@@ -413,11 +549,11 @@ fn crank_through_the_builder_with_a_lookup_table() {
     svm.set_account(table, solana_account::Account { lamports: SOL, data: d, owner: ALT_PROGRAM, executable: false, rent_epoch: 0 }).unwrap();
     let stored = parse_alt(&svm.get_account(&table).unwrap().data);
     assert_eq!(stored, addresses);
-    svm.warp_to_slot(2_000);
+    skip(&mut svm);
 
-    let cranker = Keypair::new();
-    svm.airdrop(&cranker.pubkey(), SOL).unwrap();
-    let ix = crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, 0, amount, out, &program, &metas, data);
+    let ix = crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, 0, amount, out, &program, &metas, data).unwrap();
+    // Only the cranker signs the transaction; nothing in the swap carries a signer flag.
+    assert_eq!(ix.accounts.iter().filter(|m| m.is_signer).map(|m| m.pubkey).collect::<Vec<_>>(), vec![cranker.pubkey()]);
     svm.expire_blockhash();
     let lookups = [AddressLookupTableAccount { key: table, addresses: stored }];
     let ixs = [compute_limit(600_000), ix];
@@ -434,6 +570,11 @@ fn crank_through_the_builder_with_a_lookup_table() {
     let v = sharp_vault::Vault::try_deserialize(&mut &svm.get_account(&vault).unwrap().data[..]).unwrap();
     assert_eq!(v.owed[0], 0);
     assert_eq!(v.owed[1], amount);
+    // The script's floor sums match the program's.
+    let now = svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
+    assert_eq!(leg_floor(&v, 0, now), rate / 100 * 99);
+    assert_eq!(min_out_at(rate, amount), out);
+    assert_eq!(min_out_at(rate + 1, amount), out + 1);
 }
 
 #[test]
@@ -453,60 +594,42 @@ fn pool_math_matches_the_seed() {
 // ------------------------------------------------------------ liquidity slot
 // Real Meteora DAMM v2 program; the swap leg uses the mock (test build of the vault).
 
-const POOL_PRICE_OFF: u32 = 6020;
-const BAD_POSITION: u32 = 6018;
+const BELOW_FLOOR: u32 = 6012;
 const ZERO_AMOUNT: u32 = 6013;
+const BAD_POSITION: u32 = 6018;
+const TOO_BIG: u32 = 6020;
+const TOO_SOON: u32 = 6021;
 
 fn custom(res: &TxResult) -> Option<u32> {
     let s = format!("{:?}", res.as_ref().err()?.err);
     let at = s.find("Custom(")? + 7;
     s[at..].split(')').next()?.parse().ok()
 }
-fn wait(svm: &mut LiteSVM, secs: i64) {
-    let mut c = svm.get_sysvar::<solana_clock::Clock>();
-    c.unix_timestamp += secs;
-    svm.set_sysvar(&c);
-}
 
 struct Lp {
     p: Pool,
-    mints: [Pubkey; 5],
-    programs: [Pubkey; 5],
     lp_nft: Keypair,
     mock_pool: Pubkey,
     trader: Keypair,
 }
 
-/// The launch in script order: token, vault (thirds), lp accounts, pool with 5 SOL,
-/// lock, the lp address's own empty position. Then a trader buys `pre_buy` lamports of
-/// SHARP; half of it stocks the mock swap pool, half stays with the trader.
-/// `start_bps` scales the SHARP starting rates against the seed price.
-fn launch_lp(pre_buy: u64, start_bps: u128) -> Lp {
-    let (mut svm, josh) = base();
-    let mint = launch_token(&mut svm, &josh);
-    let sharp = mint.pubkey();
-    let (mints, programs) = make_legs(&mut svm, &josh);
-    let seed_rate = SUPPLY as u128 * sharp_vault::RATE_SCALE / (5 * SOL) as u128;
-    let mut rates = [sharp_vault::RATE_SCALE / 10; 7];
-    rates[5] = seed_rate * start_bps / 10_000;
-    rates[6] = rates[5];
-    send(&mut svm, &init_ixs(&josh.pubkey(), &sharp, &mints, &programs, rates, 3333, 3333, 150), &[&josh, &mint]).expect("init");
-    send(&mut svm, &lp_account_ixs(&josh.pubkey(), &sharp), &[&josh]).expect("lp accounts");
-    let nft = Keypair::new();
-    let (ixs, liquidity) = pool_ixs(&josh.pubkey(), &sharp, &nft.pubkey(), SUPPLY, 5 * SOL, 100);
-    send(&mut svm, &ixs, &[&josh, &nft]).expect("pool");
-    send(&mut svm, &[lock_ix(&josh.pubkey(), &sharp, &nft.pubkey(), liquidity)], &[&josh]).expect("lock");
+/// The launch in script order (see `launch_pool_with`), then the lp address's own empty
+/// position. Then a trader buys `pre_buy` lamports of SHARP; half of it stocks the mock
+/// swap pool, half stays with the trader.
+fn launch_lp(pre_buy: u64) -> Lp {
+    let mut p = launch_pool();
+    let sharp = p.mint.pubkey();
     // Anyone can make the lp address's position: a stranger pays, the lp address signs nothing.
     let (maker, lp_nft) = (Keypair::new(), Keypair::new());
-    svm.airdrop(&maker.pubkey(), SOL).unwrap();
-    let r = send(&mut svm, &[lp_position_ix(&maker.pubkey(), &sharp, &lp_nft.pubkey())], &[&maker, &lp_nft]);
+    p.svm.airdrop(&maker.pubkey(), SOL).unwrap();
+    let r = send(&mut p.svm, &[lp_position_ix(&maker.pubkey(), &sharp, &lp_nft.pubkey())], &[&maker, &lp_nft]);
     if let Err(e) = &r {
         panic!("lp position: {:?}\n{:#?}", e.err, e.meta.logs);
     }
-    println!("lp position: {} compute units, cost {} lamports", r.unwrap().compute_units_consumed, SOL - lamports(&svm, &maker.pubkey()));
+    println!("lp position: {} compute units, cost {} lamports", r.unwrap().compute_units_consumed, SOL - lamports(&p.svm, &maker.pubkey()));
 
     let trader = Keypair::new();
-    svm.airdrop(&trader.pubkey(), pre_buy + 10 * SOL).unwrap();
+    p.svm.airdrop(&trader.pubkey(), pre_buy + 10 * SOL).unwrap();
     let t = trader.pubkey();
     let w = ata(&t, &WSOL, &TOK);
     let mock_pool = Pubkey::find_program_address(&[b"pool"], &mock_swap::id()).0;
@@ -518,13 +641,13 @@ fn launch_lp(pre_buy: u64, start_bps: u128) -> Lp {
         mk(&mock_pool, &WSOL),
         solana_system_interface::instruction::transfer(&t, &w, pre_buy),
         spl_token_interface::instruction::sync_native(&TOK, &w).unwrap(),
-        swap_ix(&t, &sharp, &nft.pubkey(), true, pre_buy),
+        swap_ix(&t, &sharp, &p.nft.pubkey(), true, pre_buy),
     ];
-    send(&mut svm, &ixs, &[&trader]).expect("pre-buy");
-    let got = balance(&svm, &ata(&t, &sharp, &TOK));
+    send(&mut p.svm, &ixs, &[&trader]).expect("pre-buy");
+    let got = balance(&p.svm, &ata(&t, &sharp, &TOK));
     let give = spl_token_interface::instruction::transfer(&TOK, &ata(&t, &sharp, &TOK), &ata(&mock_pool, &sharp, &TOK), &t, &[], got / 2).unwrap();
-    send(&mut svm, &[give], &[&trader]).expect("stock the mock pool");
-    Lp { p: Pool { svm, josh, mint, nft, liquidity, cost: 0 }, mints, programs, lp_nft, mock_pool, trader }
+    send(&mut p.svm, &[give], &[&trader]).expect("stock the mock pool");
+    Lp { p, lp_nft, mock_pool, trader }
 }
 
 impl Lp {
@@ -545,6 +668,12 @@ impl Lp {
     fn pool_rate(&self) -> u128 {
         sharp_vault::pool_rate(self.sqrt_price()).unwrap()
     }
+    fn out_at(&self, amount: u64, bps: u128) -> u64 {
+        (amount as u128 * self.pool_rate() / sharp_vault::RATE_SCALE * bps / 10_000) as u64
+    }
+    fn lp_sharp(&self) -> Pubkey {
+        ata(&lp_pda(&self.sharp()), &self.sharp(), &TOK)
+    }
     fn lp_balances(&self) -> (u64, u64) {
         let lp = lp_pda(&self.sharp());
         (balance(&self.p.svm, &ata(&lp, &self.sharp(), &TOK)), balance(&self.p.svm, &ata(&lp, &WSOL, &TOK)))
@@ -552,12 +681,11 @@ impl Lp {
     fn lp_position(&self) -> (u64, u128, u128, u128) {
         parse_position(&self.p.svm.get_account(&pool_keys(&self.sharp(), &self.lp_nft.pubkey()).position).unwrap().data).unwrap()
     }
-    /// Liquidity slot crank through the builder: the mock sells SHARP 1% under the pool
-    /// price (what a 1% pool fee does), delivered to `to`.
-    fn lp_crank_to(&mut self, amount: u64, to: Pubkey) -> TxResult {
+    /// Liquidity slot crank through the builder, right now: the mock delivers `out`
+    /// SHARP to `to` for `amount` lamports.
+    fn lp_crank_now(&mut self, amount: u64, out: u64, to: Pubkey) -> TxResult {
         let sharp = self.sharp();
         let vault = vault_pda(&sharp);
-        let out = (amount as u128 * self.pool_rate() / sharp_vault::RATE_SCALE * 99 / 100) as u64;
         let metas = vec![
             AccountMeta::new_readonly(vault, true),
             AccountMeta::new_readonly(self.mock_pool, false),
@@ -572,11 +700,17 @@ impl Lp {
         let data = mock_swap::instruction::Run { ops: vec![Op::Take(amount), Op::Give(out)] }.data();
         let cranker = Keypair::new();
         self.p.svm.airdrop(&cranker.pubkey(), SOL).unwrap();
-        let ix = crank_ix(&cranker.pubkey(), &sharp, &self.mints, &self.programs, 6, amount, out, &mock_swap::id(), &metas, data);
+        let ix = crank_ix(&cranker.pubkey(), &sharp, &self.p.mints, &self.p.programs, 6, amount, out, &mock_swap::id(), &metas, data).unwrap();
         send(&mut self.p.svm, &[ix], &[&cranker])
     }
+    /// After the cooldown, at 1% under the pool price (what a 1% pool fee does).
+    fn lp_crank_to(&mut self, amount: u64, to: Pubkey) -> TxResult {
+        skip(&mut self.p.svm);
+        let out = self.out_at(amount, 9_900);
+        self.lp_crank_now(amount, out, to)
+    }
     fn lp_crank(&mut self, amount: u64) -> TxResult {
-        let to = ata(&lp_pda(&self.sharp()), &self.sharp(), &TOK);
+        let to = self.lp_sharp();
         self.lp_crank_to(amount, to)
     }
     /// Everything the lp accounts can pay for at the pool's price.
@@ -584,7 +718,7 @@ impl Lp {
         let (a, b) = self.lp_balances();
         liquidity_for(self.sqrt_price(), a, b)
     }
-    fn lp_add(&mut self, liquidity: u128) -> TxResult {
+    fn lp_add_now(&mut self, liquidity: u128) -> TxResult {
         let caller = Keypair::new();
         self.p.svm.airdrop(&caller.pubkey(), SOL).unwrap();
         let ix = lp_add_ix(&caller.pubkey(), &self.sharp(), &self.lp_nft.pubkey(), liquidity);
@@ -593,6 +727,18 @@ impl Lp {
             assert!(SOL - lamports(&self.p.svm, &caller.pubkey()) <= 10_000, "the caller pays the transaction fee only");
         }
         r
+    }
+    fn lp_add(&mut self, liquidity: u128) -> TxResult {
+        skip(&mut self.p.svm);
+        self.lp_add_now(liquidity)
+    }
+    /// The trader's SOL, wrapped and plain.
+    fn trader_sol(&self) -> u64 {
+        let t = self.trader.pubkey();
+        lamports(&self.p.svm, &t) + balance(&self.p.svm, &ata(&t, &WSOL, &TOK))
+    }
+    fn trader_sharp(&self) -> u64 {
+        balance(&self.p.svm, &ata(&self.trader.pubkey(), &self.sharp(), &TOK))
     }
     fn pump(&mut self, sol_in: u64) {
         let t = self.trader.pubkey();
@@ -611,7 +757,7 @@ impl Lp {
 
 #[test]
 fn liquidity_slot_adds_to_the_real_pool_and_locks_every_add() {
-    let mut l = launch_lp(SOL / 5, 9_000);
+    let mut l = launch_lp(SOL / 5);
     let k = l.p.keys();
     let lp = lp_pda(&l.sharp());
     // The lp address owns the position's NFT account; the position starts empty.
@@ -620,7 +766,7 @@ fn liquidity_slot_adds_to_the_real_pool_and_locks_every_add() {
     assert_eq!(l.lp_position(), (0, 0, 0, 0));
 
     l.deposit(3 * SOL);
-    let amount = SOL / 20;
+    let amount = SOL / 100;
     let r = l.lp_crank(amount);
     if let Err(e) = &r {
         panic!("lp crank: {:?}\n{:#?}", e.err, e.meta.logs);
@@ -694,16 +840,17 @@ fn liquidity_slot_adds_to_the_real_pool_and_locks_every_add() {
 
 #[test]
 fn lp_add_refuses_positions_that_are_not_the_lp_addresses_own_in_this_pool() {
-    let mut l = launch_lp(SOL / 5, 9_000);
+    let mut l = launch_lp(SOL / 5);
     l.deposit(3 * SOL);
-    l.lp_crank(SOL / 20).expect("lp crank");
+    l.lp_crank(SOL / 100).expect("lp crank");
     let liq = l.full_liquidity();
     let before = l.lp_balances();
     let sharp = l.sharp();
     let caller = Keypair::new();
     l.p.svm.airdrop(&caller.pubkey(), 10 * SOL).unwrap();
+    skip(&mut l.p.svm);
 
-    // 1. The launch wallet's position (same pool, someone else's NFT).
+    // 1. The launch position through the launch wallet's old (now empty) NFT account.
     let ix = lp_add_ix(&caller.pubkey(), &sharp, &l.p.nft.pubkey(), liq);
     assert!(send(&mut l.p.svm, &[ix], &[&caller]).is_err());
     // 2. A stranger's fresh position in the same pool.
@@ -716,7 +863,7 @@ fn lp_add_refuses_positions_that_are_not_the_lp_addresses_own_in_this_pool() {
     // 3. A position the lp address does own, but in another pool.
     let other = launch_token(&mut l.p.svm, &l.p.josh);
     let (nft2, nft3) = (Keypair::new(), Keypair::new());
-    let (ixs, _) = pool_ixs(&l.p.josh.pubkey(), &other.pubkey(), &nft2.pubkey(), SUPPLY, SOL, 100);
+    let (ixs, _) = pool_ixs(&l.p.josh.pubkey(), &other.pubkey(), &nft2.pubkey(), SUPPLY, SOL, 100, 100, 0).unwrap();
     send(&mut l.p.svm, &ixs, &[&l.p.josh, &nft2]).expect("other pool");
     let mut mk = lp_position_ix(&caller.pubkey(), &other.pubkey(), &nft3.pubkey());
     mk.accounts[0].pubkey = lp_pda(&sharp);
@@ -750,48 +897,103 @@ fn lp_add_refuses_positions_that_are_not_the_lp_addresses_own_in_this_pool() {
     l.lp_add(liq).expect("the real one still works");
 }
 
+/// Burn and liquidity slot cranks are priced off the real pool, capped at 0.25% of its
+/// SOL and spaced 150 slots apart; `lp_add` is capped at 0.5% of its liquidity.
 #[test]
-fn lp_add_waits_while_the_pool_price_is_away_from_the_reference() {
-    // Pushed up: someone buys right before the add.
-    let mut l = launch_lp(SOL / 5, 9_000);
+fn pool_slot_cranks_are_priced_off_the_pool_capped_and_spaced() {
+    let mut l = launch_lp(SOL / 5);
     l.deposit(3 * SOL);
-    l.lp_crank(SOL / 20).expect("lp crank");
-    l.pump(SOL);
-    let liq = l.full_liquidity();
-    assert_eq!(custom(&l.lp_add(liq)), Some(POOL_PRICE_OFF));
-    // The same price is also too poor for a swap, so no crank helps the pusher either.
-    assert!(l.lp_crank(SOL / 20).is_err());
-    // They sell back: the price returns and the add goes through.
-    let held = balance(&l.p.svm, &ata(&l.trader.pubkey(), &l.sharp(), &TOK));
-    l.dump(held);
-    let liq = l.full_liquidity();
-    l.lp_add(liq).expect("add after the price came back");
+    let to = l.lp_sharp();
+    let info = l.p.info();
+    let cap = info.crank_cap();
+    let in_pool = balance(&l.p.svm, &l.p.keys().vault_b);
+    assert!(info.sol_depth() as u64 <= in_pool && info.sol_depth() as u64 > in_pool / 1000 * 998, "depth {} vs {in_pool} in the pool", info.sol_depth());
+    println!("pool holds {in_pool} lamports: largest crank {cap}, largest add {} of {} liquidity", info.lp_add_cap(), info.liquidity);
+    let (rate, floor) = info.rate_and_floor().unwrap();
+    assert_eq!(rate, l.pool_rate());
+    skip(&mut l.p.svm);
+    let out = l.out_at(cap + 1, 9_900);
+    assert_eq!(custom(&l.lp_crank_now(cap + 1, out, to)), Some(TOO_BIG));
+    // The floor the scripts compute is the program's: one unit under it is refused.
+    let min = min_out_at(floor, cap);
+    assert_eq!(custom(&l.lp_crank_now(cap, min - 1, to)), Some(BELOW_FLOOR));
+    l.lp_crank_now(cap, min, to).expect("at the cap, at the floor");
+    let out = l.out_at(cap / 2, 9_900);
+    assert_eq!(custom(&l.lp_crank_now(cap / 2, out, to)), Some(TOO_SOON));
 
-    // Pushed down: a holder sells right before the add.
-    let mut l = launch_lp(SOL, 6_500);
-    l.deposit(3 * SOL);
-    l.lp_crank(SOL / 20).expect("lp crank");
-    let held = balance(&l.p.svm, &ata(&l.trader.pubkey(), &l.sharp(), &TOK));
-    l.dump(held);
     let liq = l.full_liquidity();
-    assert_eq!(custom(&l.lp_add(liq)), Some(POOL_PRICE_OFF));
-    // If the price simply stays there, the band loosens by 0.5% an hour.
-    wait(&mut l.p.svm, 40 * 3600);
-    l.lp_add(liq).expect("add once the band has loosened");
-    assert_eq!(l.lp_position().3, liq);
+    assert_eq!(custom(&l.lp_add_now(info.lp_add_cap() + 1)), Some(TOO_BIG));
+    l.lp_add_now(liq / 2).expect("add");
+    assert_eq!(custom(&l.lp_add_now(liq / 4)), Some(TOO_SOON));
+    l.lp_add(liq / 4).expect("add after the cooldown");
+
+    // The price moves up (someone buys): a crank at the new price goes through at once.
+    l.pump(SOL / 2);
+    let amount = SOL / 100;
+    l.lp_crank(amount).expect("no stall after a rise");
+    // The price moves down (they sell): the old price is refused at once, the new one passes.
+    let stale = l.out_at(amount, 9_900);
+    let held = l.trader_sharp();
+    l.dump(held);
+    skip(&mut l.p.svm);
+    assert_eq!(custom(&l.lp_crank_now(amount, stale, to)), Some(BELOW_FLOOR));
+    l.lp_crank(amount).expect("at the new price");
+    // Waiting never loosens it.
+    let mut c = l.p.svm.get_sysvar::<solana_clock::Clock>();
+    c.unix_timestamp += 400 * 3600;
+    l.p.svm.set_sysvar(&c);
+    skip(&mut l.p.svm);
+    assert_eq!(custom(&l.lp_crank_now(amount, stale, to)), Some(BELOW_FLOOR));
+}
+
+/// Pushing the pool price in the same transaction as a crank (a sandwich) costs the
+/// pusher more in pool fees than the crank can lose, because the crank is capped at
+/// 0.25% of the pool's SOL. Numbers from the real pool program at a 1% fee.
+#[test]
+fn pushing_the_pool_before_a_crank_costs_more_than_it_gains() {
+    let mut l = launch_lp(SOL / 5);
+    l.deposit(3 * SOL);
+    let to = l.lp_sharp();
+    skip(&mut l.p.svm);
+    let fair = l.pool_rate();
+    let (sol_before, sharp_before) = (l.trader_sol(), l.trader_sharp());
+    // The pusher buys 0.5 SOL of SHARP (about a tenth of the pool): SHARP gets about 20% dearer.
+    l.pump(SOL / 2);
+    let pushed = l.pool_rate();
+    // The vault's crank, as large as allowed, at the worst price the program accepts.
+    let info = l.p.info();
+    let amount = info.crank_cap();
+    let min = min_out_at(info.rate_and_floor().unwrap().1, amount);
+    l.lp_crank_now(amount, min, to).expect("crank at the pushed price");
+    // The pusher sells back what they bought.
+    let bought = l.trader_sharp() - sharp_before;
+    l.dump(bought);
+    let cost = sol_before - l.trader_sol();
+    // What the vault missed against the price before the push, in lamports.
+    let fair_out = amount as u128 * fair / sharp_vault::RATE_SCALE;
+    let gain = ((fair_out - min as u128) * sharp_vault::RATE_SCALE / fair) as u64;
+    println!(
+        "sandwich: price pushed {} bps, crank {amount} lamports, the most it can lose {gain} lamports, the push cost {cost} lamports in pool fees ({}x)",
+        (fair - pushed) * 10_000 / fair,
+        cost / gain.max(1)
+    );
+    assert!(cost > 3 * gain, "push cost {cost}, crank loss {gain}");
+    // And the next crank has to wait 150 slots.
+    assert_eq!(custom(&l.lp_crank_now(amount / 2, l.out_at(amount / 2, 9_900), to)), Some(TOO_SOON));
 }
 
 #[test]
 fn lp_position_fees_go_to_the_vault_and_the_caller_gets_the_rent_back() {
-    let mut l = launch_lp(SOL, 6_500);
+    let mut l = launch_lp(SOL);
     let sharp = l.sharp();
     let vault = vault_pda(&sharp);
     l.deposit(3 * SOL);
     for _ in 0..4 {
-        l.lp_crank(SOL / 10).expect("lp crank");
+        l.lp_crank(SOL / 100).expect("lp crank");
         let liq = l.full_liquidity();
         l.lp_add(liq).expect("lp_add");
     }
+    l.p.collect(); // the launch position's fees so far, so that only new fees count below
     l.p.trade(2 * SOL);
     let caller = Keypair::new();
     l.p.svm.airdrop(&caller.pubkey(), SOL).unwrap();
@@ -802,9 +1004,11 @@ fn lp_position_fees_go_to_the_vault_and_the_caller_gets_the_rent_back() {
     }
     println!("claim_lp_fees: {} compute units", r.unwrap().compute_units_consumed);
     let got = lamports(&l.p.svm, &vault) - vault_before;
-    println!("lp position fees to the vault: {got} lamports");
-    // The position is about 7% of the pool; two 2 SOL trades at 1% with 80% to LPs.
-    assert!(got > 1_000_000 && got < 4_000_000, "vault received {got}");
+    let share = l.lp_position().3 * 1_000_000 / l.p.info().liquidity;
+    println!("lp position ({share} millionths of the pool) fees to the vault: {got} lamports");
+    // Two 2 SOL trades at 1% with 80% to the positions, this one's share of it.
+    let want = (32_000_000 * share / 1_000_000) as u64;
+    assert!(got > want * 9 / 10 && got < want * 11 / 10, "vault received {got}, expected about {want}");
     assert!(SOL - lamports(&l.p.svm, &caller.pubkey()) <= 10_000, "caller paid the transaction fee only");
     assert!(l.p.svm.get_account(&fee_pda(&sharp)).map(|a| a.lamports == 0).unwrap_or(true), "temporary account closed");
     assert_eq!(l.lp_balances(), lp_before, "no fee is paid in SHARP and nothing else moved");
@@ -813,30 +1017,30 @@ fn lp_position_fees_go_to_the_vault_and_the_caller_gets_the_rent_back() {
     assert_eq!(l.vault().owed, owed_before);
     let spendable = lamports(&l.p.svm, &vault) - l.p.svm.minimum_balance_for_rent_exemption(l.p.svm.get_account(&vault).unwrap().data.len());
     let planned = plan(owed_before, 3333, 3333, spendable);
-    assert_eq!(planned[6] - owed_before[6], (got as u128 * 3333 / 10_000) as u64);
+    assert!(planned[6] > owed_before[6]);
     // Claiming again with nothing new is harmless.
     let again = Keypair::new();
     l.p.svm.airdrop(&again.pubkey(), SOL).unwrap();
     send(&mut l.p.svm, &[claim_lp_fees_ix(&again.pubkey(), &sharp, &l.lp_nft.pubkey())], &[&again]).expect("empty claim");
     assert_eq!(lamports(&l.p.svm, &vault) - vault_before, got);
-    // The launch wallet's position cannot be claimed through the vault.
-    let ix = claim_lp_fees_ix(&again.pubkey(), &sharp, &l.p.nft.pubkey());
-    assert!(send(&mut l.p.svm, &[ix], &[&again]).is_err());
+    // The launch position pays the vault through the same instruction: the rest of the fees.
+    let rest = l.p.collect();
+    assert!((got + rest) > 30_000_000 && (got + rest) < 33_000_000, "both positions together: {}", got + rest);
 }
 
 #[test]
 fn redeem_pays_nothing_from_the_lp_address() {
-    let mut l = launch_lp(SOL / 5, 9_000);
+    let mut l = launch_lp(SOL / 5);
     let sharp = l.sharp();
     l.deposit(3 * SOL);
-    l.lp_crank(SOL / 20).expect("lp crank");
+    l.lp_crank(SOL / 100).expect("lp crank");
     let liq = l.full_liquidity();
     l.lp_add(liq / 2).expect("partial add");
     let (waiting, position) = (l.lp_balances(), l.lp_position());
     assert!(waiting.0 > 0 && waiting.1 > 0);
     // SHARP delivered to the vault's own account instead does not count for this slot.
     let wrong = ata(&vault_pda(&sharp), &sharp, &TOK);
-    assert!(l.lp_crank_to(SOL / 20, wrong).is_err());
+    assert!(l.lp_crank_to(SOL / 100, wrong).is_err());
 
     let t = l.trader.pubkey();
     let held = balance(&l.p.svm, &ata(&t, &sharp, &TOK));
@@ -844,7 +1048,7 @@ fn redeem_pays_nothing_from_the_lp_address() {
     let rent = l.p.svm.minimum_balance_for_rent_exemption(l.p.svm.get_account(&vault).unwrap().data.len());
     let pending = lamports(&l.p.svm, &vault) - rent;
     let supply = u64::from_le_bytes(l.p.svm.get_account(&sharp).unwrap().data[36..44].try_into().unwrap());
-    let ixs = redeem_ixs(&t, &sharp, &l.mints, &l.programs, held, 0);
+    let ixs = redeem_ixs(&t, &sharp, &l.p.mints, &l.p.programs, held, 0);
     let trader = l.trader.insecure_clone();
     send(&mut l.p.svm, &ixs, &[&trader]).expect("redeem");
     // Paid: that share of the vault's own SOL, less the 1.5% haircut. Nothing else.
