@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Read-only chain and Jupiter lookups for the launch scripts, plus `send`, which
+submits a transaction that was already signed by tools/sharp_launch. Standard library only."""
+import base64, json, os, sys, time, urllib.request
+
+RPC = os.environ.get("RPC", "https://api.mainnet-beta.solana.com")
+UA = {"Content-Type": "application/json", "User-Agent": "sharp-launch/1.0"}
+
+
+def http(url, body=None):
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=UA)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def rpc(method, params):
+    out = http(RPC, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    if "error" in out:
+        sys.exit(f"RPC {method} failed: {json.dumps(out['error'])[:600]}")
+    return out["result"]
+
+
+def acct(addr):
+    v = rpc("getAccountInfo", [addr, {"encoding": "base64", "commitment": "confirmed"}])["value"]
+    return None if v is None else (v["owner"], v["lamports"], v["data"][0])
+
+
+def main():
+    cmd, a = sys.argv[1], sys.argv[2:]
+    if cmd == "blockhash":
+        print(rpc("getLatestBlockhash", [{"commitment": "finalized"}])["value"]["blockhash"])
+    elif cmd == "acct":  # -> OWNER LAMPORTS DATA_B64, or MISSING
+        v = acct(a[0])
+        print("MISSING" if v is None else f"{v[0]} {v[1]} {v[2] or '-'}")
+    elif cmd == "rent":
+        print(rpc("getMinimumBalanceForRentExemption", [int(a[0])]))
+    elif cmd == "balance":
+        print(rpc("getBalance", [a[0], {"commitment": "confirmed"}])["value"])
+    elif cmd == "token-balance":  # raw amount in a token account, 0 if it does not exist
+        v = acct(a[0])
+        print(0 if v is None else int.from_bytes(base64.b64decode(v[2])[64:72], "little"))
+    elif cmd == "largest":  # top token accounts of a mint
+        for r in rpc("getTokenLargestAccounts", [a[0], {"commitment": "confirmed"}])["value"][:5]:
+            print(r["address"], r["amount"])
+    elif cmd == "send":  # signed base64 transaction -> signature, waits until confirmed
+        sig = rpc("sendTransaction", [a[0], {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}])
+        print(f"sent {sig}", file=sys.stderr)
+        for _ in range(45):
+            time.sleep(2)
+            st = rpc("getSignatureStatuses", [[sig]])["value"][0]
+            if st and st.get("err"):
+                sys.exit(f"transaction FAILED on chain: {st['err']}")
+            if st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                print(sig)
+                return
+        sys.exit(f"not confirmed after 90s, check {sig} in an explorer before running anything again")
+    elif cmd == "uri":  # the metadata address must serve the right json before it is made permanent
+        try:
+            j = http(a[0])
+        except Exception as e:
+            sys.exit(f"{a[0]} is not serving json yet ({e})")
+        if j.get("symbol") != a[1] or j.get("name") != a[2] or not j.get("image"):
+            sys.exit(f"{a[0]} does not match: name/symbol/image = {j.get('name')}/{j.get('symbol')}/{j.get('image')}")
+        print("metadata json is live:", j["name"], j["symbol"], j["image"])
+    elif cmd == "quote":  # IN OUT AMOUNT FILE -> writes the quote, prints: outAmount minOut impact route
+        api, mx, slip = os.environ["JUP_API"], os.environ.get("JUP_MAX_ACCOUNTS", "30"), os.environ.get("JUP_SLIPPAGE_BPS", "100")
+        q = http(f"{api}/quote?inputMint={a[0]}&outputMint={a[1]}&amount={a[2]}&slippageBps={slip}&maxAccounts={mx}&swapMode=ExactIn")
+        if "outAmount" not in q:
+            sys.exit(f"no quote: {json.dumps(q)[:300]}")
+        json.dump(q, open(a[3], "w"))
+        route = "+".join(r["swapInfo"]["label"].replace(" ", "") for r in q["routePlan"])
+        print(q["outAmount"], q["otherAmountThreshold"], q.get("priceImpactPct", "0")[:8], route)
+    elif cmd == "swap-ix":  # QUOTE_FILE USER DEST_TOKEN_ACCOUNT OUT_FILE
+        body = {
+            "quoteResponse": json.load(open(a[0])),
+            "userPublicKey": a[1],
+            "destinationTokenAccount": a[2],
+            "wrapAndUnwrapSol": False,
+            "useSharedAccounts": False,
+            "dynamicComputeUnitLimit": False,
+        }
+        s = http(os.environ["JUP_API"] + "/swap-instructions", body)
+        if "swapInstruction" not in s:
+            sys.exit(f"no swap instruction: {json.dumps(s)[:300]}")
+        json.dump(s, open(a[3], "w"))
+    elif cmd == "tables":  # JUP_FILE OUT_FILE [EXTRA_TABLE] -> { table: data_b64 }
+        want = list(json.load(open(a[0])).get("addressLookupTableAddresses", []))
+        if len(a) > 2 and a[2]:
+            want.append(a[2])
+        out = {}
+        if want:
+            vals = rpc("getMultipleAccounts", [want, {"encoding": "base64", "commitment": "confirmed"}])["value"]
+            for k, v in zip(want, vals):
+                if v is None:
+                    sys.exit(f"lookup table {k} not found")
+                out[k] = v["data"][0]
+        json.dump(out, open(a[1], "w"))
+    else:
+        sys.exit("unknown command")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1016 @@
+//! Local LiteSVM tests for the SHARP v2 vault. Nothing here touches a real cluster.
+//!
+//! Components: four Token-2022 mints and one legacy mint (leg 3). SHARP: legacy SPL
+//! Token, fixed supply, mint authority already removed. Swaps go through the local
+//! mock swap program (the `test-swap` build whitelists it instead of Jupiter).
+
+use {
+    anchor_lang::{
+        solana_program::{
+            instruction::{AccountMeta, Instruction},
+            pubkey::Pubkey,
+        },
+        AccountDeserialize, InstructionData, ToAccountMetas,
+    },
+    litesvm::{
+        types::{FailedTransactionMetadata, TransactionMetadata},
+        LiteSVM,
+    },
+    mock_swap::Op,
+    sharp_vault::{decayed_rate, floor_of, MIN_LEG_LAMPORTS, RATE_SCALE, WSOL_MINT},
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+    spl_associated_token_account_interface::{
+        address::get_associated_token_address_with_program_id,
+        instruction::create_associated_token_account,
+    },
+};
+
+const LEGS: usize = 5;
+const DECIMALS: [u8; LEGS] = [8, 8, 8, 6, 8];
+/// Token base units per lamport, times RATE_SCALE (so leg 0 pays 0.05 units per lamport).
+const RATES: [u128; 6] = [
+    RATE_SCALE / 20,
+    RATE_SCALE / 7,
+    RATE_SCALE / 3,
+    RATE_SCALE / 1000,
+    RATE_SCALE / 11,
+    RATE_SCALE * 50,
+];
+const SUPPLY: u64 = 1_000_000_000 * 1_000_000;
+const SOL: u64 = 1_000_000_000;
+
+const BAD_ACCOUNTS: u32 = 6000;
+const BAD_MINT: u32 = 6001;
+const BAD_VAULT: u32 = 6002;
+const SHARP_NOT_FINAL: u32 = 6003;
+const ZERO_RATE: u32 = 6004;
+const BAD_LEG: u32 = 6005;
+const TOO_SMALL: u32 = 6006;
+const NOT_OWED: u32 = 6007;
+const BAD_SWAP_PROGRAM: u32 = 6008;
+const WRONG_SPEND: u32 = 6009;
+const VAULT_TAMPERED: u32 = 6010;
+const MIN_OUT: u32 = 6011;
+const BELOW_FLOOR: u32 = 6012;
+const ZERO_AMOUNT: u32 = 6013;
+const BAD_BURN_BPS: u32 = 6015;
+const BAD_REDEEM_FEE: u32 = 6016;
+
+const VAULT_SO: &[u8] = include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../test-deploy/sharp_vault.so"));
+const MOCK_SO: &[u8] = include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../test-deploy/mock_swap.so"));
+const T22: Pubkey = spl_token_2022_interface::ID;
+const TOK: Pubkey = spl_token_interface::ID;
+
+type TxResult = Result<TransactionMetadata, FailedTransactionMetadata>;
+
+fn send(svm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair]) -> TxResult {
+    svm.expire_blockhash();
+    let mut all = vec![Instruction::new_with_bytes(
+        "ComputeBudget111111111111111111111111111111".parse().unwrap(),
+        &[&[2u8][..], &600_000u32.to_le_bytes()].concat(),
+        vec![],
+    )];
+    all.extend_from_slice(ixs);
+    let msg = Message::new_with_blockhash(&all, Some(&signers[0].pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), signers).unwrap();
+    svm.send_transaction(tx)
+}
+
+#[track_caller]
+fn expect_custom(res: TxResult, code: u32) {
+    match res {
+        Ok(_) => panic!("expected failure Custom({code}), but the transaction succeeded"),
+        Err(e) => {
+            let s = format!("{:?}", e.err);
+            assert!(s.contains(&format!("Custom({code})")), "expected Custom({code}), got {s}\nlogs: {:#?}", e.meta.logs);
+        }
+    }
+}
+
+fn balance(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
+    let acc = svm.get_account(token_account).expect("token account exists");
+    u64::from_le_bytes(acc.data[64..72].try_into().unwrap())
+}
+fn supply(svm: &LiteSVM, mint: &Pubkey) -> u64 {
+    u64::from_le_bytes(svm.get_account(mint).unwrap().data[36..44].try_into().unwrap())
+}
+fn lamports(svm: &LiteSVM, key: &Pubkey) -> u64 {
+    svm.get_account(key).map(|a| a.lamports).unwrap_or(0)
+}
+fn ata(wallet: &Pubkey, mint: &Pubkey, program: &Pubkey) -> Pubkey {
+    get_associated_token_address_with_program_id(wallet, mint, program)
+}
+fn create_ata(svm: &mut LiteSVM, payer: &Keypair, wallet: &Pubkey, mint: &Pubkey, program: &Pubkey) -> Pubkey {
+    let ix = create_associated_token_account(&payer.pubkey(), wallet, mint, program);
+    send(svm, &[ix], &[payer]).expect("create ata");
+    ata(wallet, mint, program)
+}
+
+fn create_mint(svm: &mut LiteSVM, payer: &Keypair, decimals: u8, program: Pubkey) -> Keypair {
+    let mint = Keypair::new();
+    let space = 82usize;
+    let ixs = vec![
+        solana_system_interface::instruction::create_account(
+            &payer.pubkey(),
+            &mint.pubkey(),
+            svm.minimum_balance_for_rent_exemption(space),
+            space as u64,
+            &program,
+        ),
+        if program == T22 {
+            spl_token_2022_interface::instruction::initialize_mint2(&T22, &mint.pubkey(), &payer.pubkey(), None, decimals).unwrap()
+        } else {
+            spl_token_interface::instruction::initialize_mint2(&TOK, &mint.pubkey(), &payer.pubkey(), None, decimals).unwrap()
+        },
+    ];
+    send(svm, &ixs, &[payer, &mint]).expect("create mint");
+    mint
+}
+
+fn mint_to(svm: &mut LiteSVM, authority: &Keypair, program: &Pubkey, mint: &Pubkey, to: &Pubkey, amount: u64) {
+    let ix = if *program == T22 {
+        spl_token_2022_interface::instruction::mint_to(&T22, mint, to, &authority.pubkey(), &[], amount).unwrap()
+    } else {
+        spl_token_interface::instruction::mint_to(&TOK, mint, to, &authority.pubkey(), &[], amount).unwrap()
+    };
+    send(svm, &[ix], &[authority]).expect("mint_to");
+}
+
+struct Env {
+    svm: LiteSVM,
+    admin: Keypair,
+    sharp: Keypair,
+    vault: Pubkey,
+    mints: [Pubkey; LEGS],
+    programs: [Pubkey; LEGS],
+    vaults: [Pubkey; LEGS],
+    wsol_vault: Pubkey,
+    pool: Pubkey,
+    pool_legs: [Pubkey; LEGS],
+    pool_wsol: Pubkey,
+}
+
+fn vault_pda(sharp: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"vault", sharp.as_ref()], &sharp_vault::id()).0
+}
+
+fn base() -> (LiteSVM, Keypair) {
+    let mut svm = LiteSVM::new();
+    svm.add_program(sharp_vault::id(), VAULT_SO).unwrap();
+    svm.add_program(mock_swap::id(), MOCK_SO).unwrap();
+    // The wrapped SOL mint, as it exists on every cluster.
+    let mut data = vec![0u8; 82];
+    data[44] = 9;
+    data[45] = 1;
+    svm.set_account(
+        WSOL_MINT,
+        solana_account::Account { lamports: 1_461_600, data, owner: TOK, executable: false, rent_epoch: 0 },
+    )
+    .unwrap();
+    let admin = Keypair::new();
+    svm.airdrop(&admin.pubkey(), 100_000 * SOL).unwrap();
+    (svm, admin)
+}
+
+/// A finished SHARP mint: whole supply in `admin`'s account, authority removed.
+fn make_sharp(svm: &mut LiteSVM, admin: &Keypair, revoke: bool) -> Keypair {
+    let sharp = create_mint(svm, admin, 6, TOK);
+    let acct = create_ata(svm, admin, &admin.pubkey(), &sharp.pubkey(), &TOK);
+    mint_to(svm, admin, &TOK, &sharp.pubkey(), &acct, SUPPLY);
+    if revoke {
+        let ix = spl_token_interface::instruction::set_authority(
+            &TOK,
+            &sharp.pubkey(),
+            None,
+            spl_token_interface::instruction::AuthorityType::MintTokens,
+            &admin.pubkey(),
+            &[],
+        )
+        .unwrap();
+        send(svm, &[ix], &[admin]).expect("revoke");
+    }
+    sharp
+}
+
+fn initialize_ix(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 6], mints: &[Pubkey]) -> Instruction {
+    initialize_ix_burn(payer, sharp, rates, mints, 0)
+}
+fn initialize_ix_burn(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 6], mints: &[Pubkey], burn_bps: u16) -> Instruction {
+    initialize_ix_full(payer, sharp, rates, mints, burn_bps, 0)
+}
+fn initialize_ix_full(payer: &Pubkey, sharp: &Pubkey, rates: [u128; 6], mints: &[Pubkey], burn_bps: u16, redeem_fee_bps: u16) -> Instruction {
+    let mut metas = sharp_vault::accounts::Initialize {
+        payer: *payer,
+        vault: vault_pda(sharp),
+        sharp_mint: *sharp,
+        system_program: Pubkey::default(),
+    }
+    .to_account_metas(None);
+    metas.extend(mints.iter().map(|m| AccountMeta::new_readonly(*m, false)));
+    Instruction::new_with_bytes(sharp_vault::id(), &sharp_vault::instruction::Initialize { ref_rates: rates, burn_bps, redeem_fee_bps }.data(), metas)
+}
+
+fn make_mints(svm: &mut LiteSVM, admin: &Keypair) -> ([Pubkey; LEGS], [Pubkey; LEGS]) {
+    let mut mints = [Pubkey::default(); LEGS];
+    let mut programs = [T22; LEGS];
+    programs[3] = TOK;
+    for i in 0..LEGS {
+        mints[i] = create_mint(svm, admin, DECIMALS[i], programs[i]).pubkey();
+    }
+    (mints, programs)
+}
+
+fn env() -> Env {
+    env_burn(0)
+}
+fn env_burn(burn_bps: u16) -> Env {
+    env_full(burn_bps, 0)
+}
+fn env_full(burn_bps: u16, redeem_fee_bps: u16) -> Env {
+    let (mut svm, admin) = base();
+    let (mints, programs) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, true);
+    let ix = initialize_ix_full(&admin.pubkey(), &sharp.pubkey(), RATES, &mints, burn_bps, redeem_fee_bps);
+    send(&mut svm, &[ix], &[&admin, &sharp]).expect("initialize");
+    let vault = vault_pda(&sharp.pubkey());
+    let pool = Pubkey::find_program_address(&[b"pool"], &mock_swap::id()).0;
+    let mut vaults = [Pubkey::default(); LEGS];
+    let mut pool_legs = [Pubkey::default(); LEGS];
+    for i in 0..LEGS {
+        vaults[i] = create_ata(&mut svm, &admin, &vault, &mints[i], &programs[i]);
+        pool_legs[i] = create_ata(&mut svm, &admin, &pool, &mints[i], &programs[i]);
+        mint_to(&mut svm, &admin, &programs[i], &mints[i], &pool_legs[i], u64::MAX / 4);
+    }
+    let wsol_vault = create_ata(&mut svm, &admin, &vault, &WSOL_MINT, &TOK);
+    let pool_wsol = create_ata(&mut svm, &admin, &pool, &WSOL_MINT, &TOK);
+    Env { svm, admin, sharp, vault, mints, programs, vaults, wsol_vault, pool, pool_legs, pool_wsol }
+}
+
+impl Env {
+    fn state(&self) -> sharp_vault::Vault {
+        let acc = self.svm.get_account(&self.vault).unwrap();
+        sharp_vault::Vault::try_deserialize(&mut &acc.data[..]).unwrap()
+    }
+    fn rent(&self) -> u64 {
+        self.svm.minimum_balance_for_rent_exemption(self.svm.get_account(&self.vault).unwrap().data.len())
+    }
+    fn pending(&self) -> u64 {
+        lamports(&self.svm, &self.vault) - self.rent()
+    }
+    /// Anyone sends SOL to the vault with a plain transfer.
+    fn deposit(&mut self, amount: u64) {
+        let ix = solana_system_interface::instruction::transfer(&self.admin.pubkey(), &self.vault, amount);
+        send(&mut self.svm, &[ix], &[&self.admin]).expect("deposit");
+    }
+    fn now(&self) -> i64 {
+        self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp
+    }
+    fn wait(&mut self, secs: i64) {
+        let mut c = self.svm.get_sysvar::<solana_clock::Clock>();
+        c.unix_timestamp += secs;
+        self.svm.set_sysvar(&c);
+    }
+    /// Tokens out for `amount_in` lamports at `bps` of the starting rate.
+    fn out_at(&self, leg: usize, amount_in: u64, bps: u128) -> u64 {
+        (amount_in as u128 * RATES[leg] * bps / 10_000 / RATE_SCALE) as u64
+    }
+    /// The honest swap: take `amount_in` wrapped SOL, give `out` of the leg token.
+    fn swap_ops(&self, leg: usize, amount_in: u64, out: u64) -> (Vec<Op>, Vec<AccountMeta>) {
+        (
+            vec![Op::Take(amount_in), Op::Give(out)],
+            vec![
+                AccountMeta::new_readonly(WSOL_MINT, false),
+                AccountMeta::new(self.wsol_vault, false),
+                AccountMeta::new(self.pool_wsol, false),
+                AccountMeta::new_readonly(self.mints[leg], false),
+                AccountMeta::new(self.pool_legs[leg], false),
+                AccountMeta::new(self.vaults[leg], false),
+            ],
+        )
+    }
+    fn crank_ix(&self, cranker: &Pubkey, leg: u8, amount_in: u64, min_out: u64, ops: Vec<Op>, op_accounts: Vec<AccountMeta>) -> Instruction {
+        self.crank_ix_with(cranker, leg, amount_in, min_out, ops, op_accounts, mock_swap::id(), self.vaults, self.wsol_vault)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn crank_ix_with(
+        &self,
+        cranker: &Pubkey,
+        leg: u8,
+        amount_in: u64,
+        min_out: u64,
+        ops: Vec<Op>,
+        op_accounts: Vec<AccountMeta>,
+        swap_program: Pubkey,
+        vaults: [Pubkey; LEGS],
+        wsol_vault: Pubkey,
+    ) -> Instruction {
+        let mut metas = sharp_vault::accounts::Crank {
+            cranker: *cranker,
+            vault: self.vault,
+            wsol_vault,
+            token_program: TOK,
+            swap_program,
+            system_program: Pubkey::default(),
+        }
+        .to_account_metas(None);
+        metas.extend(vaults.iter().map(|v| AccountMeta::new(*v, false)));
+        // The swap instruction's accounts: authority, pool, token program, then the ops'.
+        metas.push(AccountMeta::new_readonly(self.vault, false));
+        metas.push(AccountMeta::new_readonly(self.pool, false));
+        metas.push(AccountMeta::new_readonly(TOK, false));
+        metas.extend(op_accounts);
+        metas.push(AccountMeta::new_readonly(T22, false));
+        let swap_data = mock_swap::instruction::Run { ops }.data();
+        Instruction::new_with_bytes(
+            sharp_vault::id(),
+            &sharp_vault::instruction::Crank { leg, amount_in, min_out, swap_data }.data(),
+            metas,
+        )
+    }
+    /// Honest crank of `amount_in` on `leg` at `bps` of the starting rate, by a stranger.
+    fn crank(&mut self, leg: usize, amount_in: u64, bps: u128) -> TxResult {
+        let out = self.out_at(leg, amount_in, bps);
+        let (ops, accts) = self.swap_ops(leg, amount_in, out);
+        self.crank_ops(leg, amount_in, out, ops, accts)
+    }
+    fn crank_ops(&mut self, leg: usize, amount_in: u64, min_out: u64, ops: Vec<Op>, accts: Vec<AccountMeta>) -> TxResult {
+        let stranger = Keypair::new();
+        self.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+        let ix = self.crank_ix(&stranger.pubkey(), leg as u8, amount_in, min_out, ops, accts);
+        send(&mut self.svm, &[ix], &[&stranger])
+    }
+    /// A holder with `amount` SHARP and an account for every component.
+    fn holder(&mut self, amount: u64) -> (Keypair, Pubkey, [Pubkey; LEGS]) {
+        let kp = Keypair::new();
+        self.svm.airdrop(&kp.pubkey(), SOL).unwrap();
+        let sharp_acct = create_ata(&mut self.svm, &self.admin, &kp.pubkey(), &self.sharp.pubkey(), &TOK);
+        let from = ata(&self.admin.pubkey(), &self.sharp.pubkey(), &TOK);
+        let ix = spl_token_interface::instruction::transfer(&TOK, &from, &sharp_acct, &self.admin.pubkey(), &[], amount).unwrap();
+        send(&mut self.svm, &[ix], &[&self.admin]).expect("fund holder");
+        let mut comp = [Pubkey::default(); LEGS];
+        for i in 0..LEGS {
+            comp[i] = create_ata(&mut self.svm, &self.admin, &kp.pubkey(), &self.mints[i], &self.programs[i]);
+        }
+        (kp, sharp_acct, comp)
+    }
+    fn redeem_ix(&self, user: &Pubkey, user_sharp: &Pubkey, comp: &[Pubkey; LEGS], amount: u64, skip_mask: u8) -> Instruction {
+        let mut metas = sharp_vault::accounts::Redeem {
+            user: *user,
+            vault: self.vault,
+            sharp_mint: self.sharp.pubkey(),
+            user_sharp: *user_sharp,
+            sharp_token_program: TOK,
+        }
+        .to_account_metas(None);
+        for i in 0..LEGS {
+            metas.push(AccountMeta::new_readonly(self.mints[i], false));
+            metas.push(AccountMeta::new(comp[i], false));
+            metas.push(AccountMeta::new(self.vaults[i], false));
+        }
+        metas.push(AccountMeta::new_readonly(T22, false));
+        Instruction::new_with_bytes(sharp_vault::id(), &sharp_vault::instruction::Redeem { amount, skip_mask }.data(), metas)
+    }
+    /// Redeem with the admin paying the fee, so the holder's SOL change is exact.
+    fn redeem(&mut self, h: &(Keypair, Pubkey, [Pubkey; LEGS]), amount: u64, skip_mask: u8) -> TxResult {
+        let ix = self.redeem_ix(&h.0.pubkey(), &h.1, &h.2, amount, skip_mask);
+        let admin = self.admin.insecure_clone();
+        send(&mut self.svm, &[ix], &[&admin, &h.0])
+    }
+}
+
+// ---------------------------------------------------------------- initialize
+
+#[test]
+fn initialize_records_the_five_mints_and_rates() {
+    let e = env();
+    let v = e.state();
+    assert_eq!(v.sharp_mint, e.sharp.pubkey());
+    assert_eq!(v.mints, e.mints);
+    assert_eq!(v.token_programs, e.programs);
+    assert_eq!(v.ref_rate, RATES);
+    assert_eq!(v.owed, [0; 6]);
+}
+
+#[test]
+fn initialize_needs_the_mint_keypair_to_sign() {
+    let (mut svm, admin) = base();
+    let (mints, _) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, true);
+    let mut ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &mints);
+    ix.accounts[2].is_signer = false;
+    let res = send(&mut svm, &[ix], &[&admin]);
+    assert!(res.is_err(), "a stranger must not be able to open the vault for someone else's token");
+}
+
+#[test]
+fn initialize_refuses_a_mint_that_can_still_be_minted() {
+    let (mut svm, admin) = base();
+    let (mints, _) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, false);
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &mints);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), SHARP_NOT_FINAL);
+}
+
+#[test]
+fn initialize_refuses_bad_inputs_and_cannot_run_twice() {
+    let (mut svm, admin) = base();
+    let (mints, _) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, true);
+    let mut dup = mints;
+    dup[4] = dup[0];
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &dup);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_MINT);
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &mints[..4]);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_ACCOUNTS);
+    let mut zero = RATES;
+    zero[2] = 0;
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), zero, &mints);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), ZERO_RATE);
+    let mut wsol = mints;
+    wsol[1] = WSOL_MINT;
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &wsol);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_MINT);
+    let ix = initialize_ix(&admin.pubkey(), &sharp.pubkey(), RATES, &mints);
+    send(&mut svm, &[ix.clone()], &[&admin, &sharp]).expect("first initialize");
+    assert!(send(&mut svm, &[ix], &[&admin, &sharp]).is_err(), "second initialize must fail");
+}
+
+// --------------------------------------------------------------------- crank
+
+#[test]
+fn crank_splits_sol_five_ways_and_buys_one_leg() {
+    let mut e = env();
+    e.deposit(5 * SOL + 3);
+    let out = e.out_at(0, SOL, 10_000);
+    e.crank(0, SOL, 10_000).expect("crank leg 0");
+    let v = e.state();
+    assert_eq!(v.owed[..5], [0, SOL, SOL, SOL, SOL], "20% each, leg 0 spent");
+    assert_eq!(balance(&e.svm, &e.vaults[0]), out);
+    assert_eq!(balance(&e.svm, &e.wsol_vault), 0);
+    assert_eq!(balance(&e.svm, &e.pool_wsol), SOL);
+    assert_eq!(e.pending(), 4 * SOL + 3);
+}
+
+#[test]
+fn all_five_legs_get_bought_with_equal_sol() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    for leg in 0..LEGS {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+        assert_eq!(balance(&e.svm, &e.vaults[leg]), e.out_at(leg, 2 * SOL, 10_000));
+    }
+    assert_eq!(e.state().owed, [0; 6]);
+    assert_eq!(e.pending(), 0);
+    assert_eq!(balance(&e.svm, &e.pool_wsol), 10 * SOL);
+}
+
+#[test]
+fn later_deposits_are_split_on_top_of_what_is_still_owed() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    e.crank(0, SOL / 2, 10_000).expect("partial crank");
+    assert_eq!(e.state().owed[..5], [SOL / 2, SOL, SOL, SOL, SOL]);
+    e.deposit(10 * SOL);
+    e.crank(1, 3 * SOL, 10_000).expect("crank after second deposit");
+    assert_eq!(e.state().owed[..5], [SOL / 2 + 2 * SOL, 0, 3 * SOL, 3 * SOL, 3 * SOL]);
+}
+
+#[test]
+fn crank_refuses_more_than_the_leg_is_owed_or_dust() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    expect_custom(e.crank(0, SOL + 1, 10_000), NOT_OWED);
+    expect_custom(e.crank(0, MIN_LEG_LAMPORTS - 1, 10_000), TOO_SMALL);
+    let (ops, accts) = e.swap_ops(0, SOL, 1);
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let ix = e.crank_ix(&stranger.pubkey(), 6, SOL, 1, ops, accts);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), BAD_LEG);
+    // Nothing owed at all once the vault is empty.
+    let mut e = env();
+    expect_custom(e.crank(0, MIN_LEG_LAMPORTS, 10_000), NOT_OWED);
+}
+
+#[test]
+fn crank_enforces_the_callers_min_out() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let out = e.out_at(2, SOL, 10_000);
+    let (ops, accts) = e.swap_ops(2, SOL, out);
+    expect_custom(e.crank_ops(2, SOL, out + 1, ops, accts), MIN_OUT);
+}
+
+#[test]
+fn crank_refuses_a_price_below_the_floor_even_with_min_out_zero() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    // 3% under the reference is the limit.
+    let bad = e.out_at(1, SOL, 9_699);
+    let (ops, accts) = e.swap_ops(1, SOL, bad);
+    expect_custom(e.crank_ops(1, SOL, 0, ops, accts), BELOW_FLOOR);
+    e.crank(1, SOL, 9_701).expect("just inside the tolerance");
+    // A crank inside the tolerance does not move the reference down.
+    assert_eq!(e.state().ref_rate[1], RATES[1]);
+}
+
+#[test]
+fn repeated_cheap_cranks_cannot_walk_the_floor_down() {
+    let mut e = env();
+    e.deposit(50 * SOL);
+    for _ in 0..5 {
+        e.crank(0, SOL, 9_701).expect("inside tolerance");
+    }
+    assert_eq!(e.state().ref_rate[0], RATES[0]);
+    expect_custom(e.crank(0, SOL, 9_600), BELOW_FLOOR);
+}
+
+#[test]
+fn the_floor_loosens_with_time_and_a_better_price_resets_it() {
+    let mut e = env();
+    e.deposit(50 * SOL);
+    expect_custom(e.crank(0, SOL, 9_000), BELOW_FLOOR);
+    // 0.5% an hour: after 16 hours the reference is 8% lower, the floor about 10.8% lower.
+    e.wait(16 * 3600);
+    let v = e.state();
+    let reference = decayed_rate(v.ref_rate[0], v.ref_time[0], e.now());
+    assert_eq!(reference, RATES[0] / 100 * 92);
+    expect_custom(e.crank(0, SOL, 8_900), BELOW_FLOOR);
+    e.crank(0, SOL, 9_000).expect("allowed after the floor loosened");
+    assert_eq!(e.state().ref_rate[0], RATES[0], "a price under the reference leaves it alone");
+    // A price above the loosened reference becomes the new reference, timed now.
+    e.crank(0, SOL, 9_500).expect("better price");
+    let v = e.state();
+    assert_eq!(v.ref_rate[0], RATES[0] / 100 * 95);
+    assert_eq!(v.ref_time[0], e.now());
+    assert_eq!(floor_of(v.ref_rate[0]), v.ref_rate[0] / 100 * 97);
+    expect_custom(e.crank(0, SOL, 9_000), BELOW_FLOOR);
+}
+
+#[test]
+fn one_crank_can_raise_the_reference_by_five_percent_at_most() {
+    let mut e = env();
+    e.deposit(50 * SOL);
+    e.crank(3, SOL, 30_000).expect("a gift of a price");
+    assert_eq!(e.state().ref_rate[3], RATES[3] / 100 * 105);
+    // The honest price is still accepted afterwards (inside the 3% tolerance of +5%... no: 100/105 is 4.8% under).
+    expect_custom(e.crank(3, SOL, 10_000), BELOW_FLOOR);
+    e.crank(3, SOL, 10_200).expect("within tolerance of the raised reference");
+    // And it frees itself with time.
+    e.wait(5 * 3600);
+    e.crank(3, SOL, 10_000).expect("honest price after the reference loosened");
+}
+
+#[test]
+fn crank_only_calls_the_whitelisted_swap_program() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let out = e.out_at(0, SOL, 10_000);
+    let (ops, accts) = e.swap_ops(0, SOL, out);
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let ix = e.crank_ix_with(&stranger.pubkey(), 0, SOL, out, ops, accts, TOK, e.vaults, e.wsol_vault);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), BAD_SWAP_PROGRAM);
+}
+
+#[test]
+fn crank_refuses_token_accounts_that_are_not_the_vaults() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let out = e.out_at(0, SOL, 10_000);
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let mine = create_ata(&mut e.svm, &stranger, &stranger.pubkey(), &e.mints[0], &T22);
+    let (ops, accts) = e.swap_ops(0, SOL, out);
+    let mut vaults = e.vaults;
+    vaults[0] = mine;
+    let ix = e.crank_ix_with(&stranger.pubkey(), 0, SOL, out, ops.clone(), accts.clone(), mock_swap::id(), vaults, e.wsol_vault);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), BAD_VAULT);
+    let my_wsol = create_ata(&mut e.svm, &stranger, &stranger.pubkey(), &WSOL_MINT, &TOK);
+    let ix = e.crank_ix_with(&stranger.pubkey(), 0, SOL, out, ops, accts, mock_swap::id(), e.vaults, my_wsol);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), BAD_VAULT);
+}
+
+#[test]
+fn bought_tokens_must_land_in_the_vault() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let out = e.out_at(0, SOL, 10_000);
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let mine = create_ata(&mut e.svm, &stranger, &stranger.pubkey(), &e.mints[0], &T22);
+    let (ops, mut accts) = e.swap_ops(0, SOL, out);
+    accts[5] = AccountMeta::new(mine, false);
+    let ix = e.crank_ix(&stranger.pubkey(), 0, SOL, 0, ops, accts);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), MIN_OUT);
+    assert_eq!(e.pending(), 5 * SOL, "nothing left the vault");
+}
+
+#[test]
+fn the_swap_must_spend_exactly_the_wrapped_amount() {
+    let mut e = env();
+    e.deposit(5 * SOL);
+    let out = e.out_at(0, SOL, 10_000);
+    let (_, accts) = e.swap_ops(0, SOL, out);
+    expect_custom(e.crank_ops(0, SOL, out, vec![Op::Take(SOL - 1), Op::Give(out)], accts), WRONG_SPEND);
+    // Wrapped SOL that someone parked in the vault's account earlier cannot be taken either.
+    let ix = solana_system_interface::instruction::transfer(&e.admin.pubkey(), &e.wsol_vault, 7 * SOL);
+    let sync = spl_token_interface::instruction::sync_native(&TOK, &e.wsol_vault).unwrap();
+    let admin = e.admin.insecure_clone();
+    send(&mut e.svm, &[ix, sync], &[&admin]).expect("park wsol");
+    let (_, accts) = e.swap_ops(0, SOL, out);
+    expect_custom(e.crank_ops(0, SOL, out, vec![Op::Take(SOL + 1), Op::Give(out)], accts), WRONG_SPEND);
+    e.crank(0, SOL, 10_000).expect("honest crank still works");
+    assert_eq!(balance(&e.svm, &e.wsol_vault), 7 * SOL);
+}
+
+#[test]
+fn a_swap_cannot_take_tokens_from_another_leg() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    e.crank(1, SOL, 10_000).expect("fill leg 1");
+    let out = e.out_at(0, SOL, 10_000);
+    let (mut ops, mut accts) = e.swap_ops(0, SOL, out);
+    ops.push(Op::Take(5));
+    accts.push(AccountMeta::new_readonly(e.mints[1], false));
+    accts.push(AccountMeta::new(e.vaults[1], false));
+    accts.push(AccountMeta::new(e.pool_legs[1], false));
+    expect_custom(e.crank_ops(0, SOL, out, ops, accts), VAULT_TAMPERED);
+}
+
+#[test]
+fn a_swap_cannot_leave_a_delegate_owner_or_close_authority_behind() {
+    for (op, on_wsol) in [
+        (Op::Approve(u64::MAX), false),
+        (Op::Approve(u64::MAX), true),
+        (Op::SetOwner, true),
+        (Op::SetClose, false),
+        (Op::SetClose, true),
+    ] {
+        let mut e = env();
+        e.deposit(10 * SOL);
+        let out = e.out_at(3, SOL, 10_000);
+        let (mut ops, mut accts) = e.swap_ops(3, SOL, out);
+        ops.push(op);
+        // Leg 3 is the legacy-program leg, where an owner change is possible at all.
+        accts.push(AccountMeta::new(if on_wsol { e.wsol_vault } else { e.vaults[3] }, false));
+        if matches!(op, Op::Approve(_)) {
+            accts.push(AccountMeta::new_readonly(e.pool, false));
+        }
+        expect_custom(e.crank_ops(3, SOL, out, ops, accts), VAULT_TAMPERED);
+    }
+    let mut e = env();
+    e.deposit(10 * SOL);
+    let out = e.out_at(3, SOL, 10_000);
+    let (mut ops, mut accts) = e.swap_ops(3, SOL, out);
+    ops.push(Op::SetOwner);
+    accts.push(AccountMeta::new(e.vaults[3], false));
+    expect_custom(e.crank_ops(3, SOL, out, ops, accts), VAULT_TAMPERED);
+}
+
+// -------------------------------------------------------------------- redeem
+
+#[test]
+fn redeem_pays_the_holders_share_of_every_token_and_unswapped_sol() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    for leg in 0..4 {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    // Leg 4 is still 2 SOL of unswapped money. A holder with 40% of the supply leaves.
+    let amount = SUPPLY / 5 * 2;
+    let h = e.holder(amount);
+    let held: Vec<u64> = (0..LEGS).map(|i| balance(&e.svm, &e.vaults[i])).collect();
+    let sol_before = lamports(&e.svm, &h.0.pubkey());
+    e.redeem(&h, amount, 0).expect("redeem");
+    for i in 0..LEGS {
+        let want = (held[i] as u128 * 2 / 5) as u64;
+        assert_eq!(balance(&e.svm, &h.2[i]), want, "leg {i}");
+        assert_eq!(balance(&e.svm, &e.vaults[i]), held[i] - want);
+    }
+    assert_eq!(balance(&e.svm, &h.2[4]), 0);
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - sol_before, 2 * SOL / 5 * 2);
+    assert_eq!(e.pending(), 2 * SOL - 2 * SOL / 5 * 2);
+    assert_eq!(e.state().owed[..5], [0, 0, 0, 0, 2 * SOL - 2 * SOL / 5 * 2]);
+    assert_eq!(supply(&e.svm, &e.sharp.pubkey()), SUPPLY - amount);
+    assert_eq!(balance(&e.svm, &h.1), 0);
+    // The rest of the SOL can still be cranked for those who stayed.
+    let left = e.state().owed[4];
+    e.crank(4, left, 10_000).expect("crank the remainder");
+    assert_eq!(e.pending(), 0);
+}
+
+#[test]
+fn two_holders_redeeming_in_turn_each_get_their_share() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    for leg in 0..LEGS {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    let a = e.holder(SUPPLY / 4);
+    let b = e.holder(SUPPLY / 4);
+    let held0 = balance(&e.svm, &e.vaults[0]);
+    e.redeem(&a, SUPPLY / 4, 0).expect("a");
+    e.redeem(&b, SUPPLY / 4, 0).expect("b");
+    assert_eq!(balance(&e.svm, &a.2[0]), held0 / 4);
+    // b owned a third of what was left, which is the same quarter of the original.
+    let diff = balance(&e.svm, &b.2[0]).abs_diff(held0 / 4);
+    assert!(diff <= 1, "rounding only, got {diff}");
+    assert!(balance(&e.svm, &e.vaults[0]) >= held0 / 2);
+}
+
+#[test]
+fn redeeming_the_whole_supply_empties_the_vault() {
+    let mut e = env();
+    e.deposit(10 * SOL + 4);
+    for leg in 0..3 {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    let h = e.holder(SUPPLY);
+    e.redeem(&h, SUPPLY, 0).expect("redeem all");
+    for i in 0..LEGS {
+        assert_eq!(balance(&e.svm, &e.vaults[i]), 0);
+    }
+    assert_eq!(e.pending(), 0);
+    assert_eq!(e.state().owed, [0; 6]);
+    assert_eq!(supply(&e.svm, &e.sharp.pubkey()), 0);
+}
+
+#[test]
+fn redeem_can_skip_a_leg_that_cannot_move() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    for leg in 0..LEGS {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    let h = e.holder(SUPPLY / 2);
+    let held: Vec<u64> = (0..LEGS).map(|i| balance(&e.svm, &e.vaults[i])).collect();
+    // Close the holder's leg 3 account so a transfer to it must fail.
+    let ix = spl_token_interface::instruction::close_account(&TOK, &h.2[3], &h.0.pubkey(), &h.0.pubkey(), &[]).unwrap();
+    send(&mut e.svm, &[ix], &[&h.0]).expect("close");
+    assert!(e.redeem(&h, SUPPLY / 2, 0).is_err(), "all five legs are required without a skip");
+    e.redeem(&h, SUPPLY / 2, 1 << 3).expect("redeem skipping leg 3");
+    for i in 0..LEGS {
+        if i == 3 {
+            assert_eq!(balance(&e.svm, &e.vaults[i]), held[i], "skipped share stays in the vault");
+        } else {
+            assert_eq!(balance(&e.svm, &h.2[i]), held[i] / 2);
+        }
+    }
+}
+
+#[test]
+fn redeem_refuses_wrong_accounts_and_zero() {
+    let mut e = env();
+    e.deposit(10 * SOL);
+    e.crank(0, 2 * SOL, 10_000).expect("crank");
+    let h = e.holder(SUPPLY / 10);
+    expect_custom(e.redeem(&h, 0, 0), ZERO_AMOUNT);
+    // Someone else's token account in place of the vault's.
+    let mut ix = e.redeem_ix(&h.0.pubkey(), &h.1, &h.2, 1_000_000, 0);
+    ix.accounts[5 + 2].pubkey = e.pool_legs[0];
+    let admin = e.admin.insecure_clone();
+    expect_custom(send(&mut e.svm, &[ix], &[&admin, &h.0]), BAD_VAULT);
+    // A wrong mint.
+    let mut ix = e.redeem_ix(&h.0.pubkey(), &h.1, &h.2, 1_000_000, 0);
+    ix.accounts[5].pubkey = e.mints[1];
+    expect_custom(send(&mut e.svm, &[ix], &[&admin, &h.0]), BAD_MINT);
+    // Too few accounts.
+    let mut ix = e.redeem_ix(&h.0.pubkey(), &h.1, &h.2, 1_000_000, 0);
+    ix.accounts.truncate(5 + 14);
+    expect_custom(send(&mut e.svm, &[ix], &[&admin, &h.0]), BAD_ACCOUNTS);
+    // Burning more than you hold fails in the token program.
+    assert!(e.redeem(&h, SUPPLY / 10 + 1, 0).is_err());
+    // Nobody can redeem with SHARP they do not sign for.
+    let other = e.holder(SUPPLY / 10);
+    let ix = e.redeem_ix(&h.0.pubkey(), &other.1, &h.2, 1_000_000, 0);
+    assert!(send(&mut e.svm, &[ix], &[&admin, &h.0]).is_err());
+}
+
+#[test]
+fn the_program_has_exactly_three_instructions_and_no_withdraw() {
+    // Guard against a later edit quietly adding an admin path: the instruction module
+    // is exhaustively matched here, so a new instruction breaks this test's build.
+    fn name(i: u8) -> &'static str {
+        match i {
+            0 => std::any::type_name::<sharp_vault::instruction::Initialize>(),
+            1 => std::any::type_name::<sharp_vault::instruction::Crank>(),
+            _ => std::any::type_name::<sharp_vault::instruction::Redeem>(),
+        }
+    }
+    let src = include_str!("../src/lib.rs");
+    let count = src.matches("    pub fn ").filter(|_| true).count();
+    let handlers = src.split("pub mod sharp_vault").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert_eq!(handlers.matches("\n    pub fn ").count(), 3, "initialize, crank, redeem only ({count})");
+    assert!(name(0).ends_with("Initialize") && name(1).ends_with("Crank") && name(2).ends_with("Redeem"));
+}
+
+// -------------------------------------------------------------- buy and burn
+
+struct BurnAccts {
+    vault_sharp: Pubkey,
+    pool_sharp: Pubkey,
+}
+
+fn burn_setup(e: &mut Env) -> BurnAccts {
+    let sharp = e.sharp.pubkey();
+    let admin = e.admin.insecure_clone();
+    let vault_sharp = create_ata(&mut e.svm, &admin, &e.vault, &sharp, &TOK);
+    let pool_sharp = create_ata(&mut e.svm, &admin, &e.pool, &sharp, &TOK);
+    let from = ata(&admin.pubkey(), &sharp, &TOK);
+    let ix = spl_token_interface::instruction::transfer(&TOK, &from, &pool_sharp, &admin.pubkey(), &[], SUPPLY / 2).unwrap();
+    send(&mut e.svm, &[ix], &[&admin]).expect("fund pool with SHARP");
+    BurnAccts { vault_sharp, pool_sharp }
+}
+
+/// Crank the burn slot: swap `amount_in` lamports for `out` SHARP into the vault.
+fn burn_crank(e: &mut Env, b: &BurnAccts, amount_in: u64, out: u64, min_out: u64, to: Pubkey) -> TxResult {
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let mut metas = sharp_vault::accounts::Crank {
+        cranker: stranger.pubkey(),
+        vault: e.vault,
+        wsol_vault: e.wsol_vault,
+        token_program: TOK,
+        swap_program: mock_swap::id(),
+        system_program: Pubkey::default(),
+    }
+    .to_account_metas(None);
+    metas.extend(e.vaults.iter().map(|v| AccountMeta::new(*v, false)));
+    metas.push(AccountMeta::new(b.vault_sharp, false));
+    metas.push(AccountMeta::new(e.sharp.pubkey(), false));
+    metas.push(AccountMeta::new_readonly(e.vault, false));
+    metas.push(AccountMeta::new_readonly(e.pool, false));
+    metas.push(AccountMeta::new_readonly(TOK, false));
+    metas.extend([
+        AccountMeta::new_readonly(WSOL_MINT, false),
+        AccountMeta::new(e.wsol_vault, false),
+        AccountMeta::new(e.pool_wsol, false),
+        AccountMeta::new_readonly(e.sharp.pubkey(), false),
+        AccountMeta::new(b.pool_sharp, false),
+        AccountMeta::new(to, false),
+    ]);
+    let swap_data = mock_swap::instruction::Run { ops: vec![Op::Take(amount_in), Op::Give(out)] }.data();
+    let ix = Instruction::new_with_bytes(
+        sharp_vault::id(),
+        &sharp_vault::instruction::Crank { leg: 5, amount_in, min_out, swap_data }.data(),
+        metas,
+    );
+    send(&mut e.svm, &[ix], &[&stranger])
+}
+
+#[test]
+fn burn_bps_is_fixed_at_initialize_and_capped() {
+    let (mut svm, admin) = base();
+    let (mints, _) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, true);
+    let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), RATES, &mints, 5_001);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_BURN_BPS);
+    let mut zero = RATES;
+    zero[5] = 0;
+    let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), zero, &mints, 2_000);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), ZERO_RATE);
+    // With the burn off, a zero SHARP rate is fine.
+    let ix = initialize_ix_burn(&admin.pubkey(), &sharp.pubkey(), zero, &mints, 0);
+    send(&mut svm, &[ix], &[&admin, &sharp]).expect("burn off");
+    assert_eq!(env_burn(5_000).state().burn_bps, 5_000);
+}
+
+#[test]
+fn with_burn_off_nothing_is_set_aside_and_the_burn_slot_cannot_run() {
+    let mut e = env_burn(0);
+    let b = burn_setup(&mut e);
+    e.deposit(10 * SOL);
+    e.crank(0, SOL, 10_000).expect("crank");
+    let v = e.state();
+    assert_eq!(v.owed, [SOL, 2 * SOL, 2 * SOL, 2 * SOL, 2 * SOL, 0]);
+    expect_custom(burn_crank(&mut e, &b, SOL, 50 * SOL, 0, b.vault_sharp), NOT_OWED);
+    assert_eq!(supply(&e.svm, &e.sharp.pubkey()), SUPPLY);
+    assert_eq!(e.state().burned, 0);
+}
+
+#[test]
+fn with_burn_at_20_percent_sol_is_split_and_sharp_is_bought_and_burned() {
+    let mut e = env_burn(2_000);
+    let b = burn_setup(&mut e);
+    e.deposit(10 * SOL);
+    e.crank(0, SOL, 10_000).expect("crank a leg");
+    let leg = 8 * SOL / 5;
+    assert_eq!(e.state().owed, [leg - SOL, leg, leg, leg, leg, 2 * SOL]);
+    // Someone left SHARP in the vault's account: it is burned along with the purchase.
+    let from = ata(&e.admin.pubkey(), &e.sharp.pubkey(), &TOK);
+    let ix = spl_token_interface::instruction::transfer(&TOK, &from, &b.vault_sharp, &e.admin.pubkey(), &[], 777).unwrap();
+    let admin = e.admin.insecure_clone();
+    send(&mut e.svm, &[ix], &[&admin]).expect("donate");
+    let out = 50 * SOL; // RATES[5] is 50 SHARP base units per lamport
+    burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp).expect("buy and burn");
+    assert_eq!(supply(&e.svm, &e.sharp.pubkey()), SUPPLY - out - 777);
+    assert_eq!(balance(&e.svm, &b.vault_sharp), 0);
+    let v = e.state();
+    assert_eq!(v.burned, out + 777);
+    assert_eq!(v.owed[5], SOL);
+    assert_eq!(balance(&e.svm, &e.pool_wsol), 2 * SOL);
+    // Same guards as the legs.
+    expect_custom(burn_crank(&mut e, &b, SOL, out * 96 / 100, 0, b.vault_sharp), BELOW_FLOOR);
+    expect_custom(burn_crank(&mut e, &b, SOL, out, out + 1, b.vault_sharp), MIN_OUT);
+    expect_custom(burn_crank(&mut e, &b, SOL + 1, out, 0, b.vault_sharp), NOT_OWED);
+    let stranger_acct = ata(&e.admin.pubkey(), &e.sharp.pubkey(), &TOK);
+    expect_custom(burn_crank(&mut e, &b, SOL, out, 0, stranger_acct), MIN_OUT);
+    burn_crank(&mut e, &b, SOL, out, out, b.vault_sharp).expect("second burn");
+    assert_eq!(e.state().burned, 2 * out + 777);
+    assert_eq!(e.state().owed[5], 0);
+}
+
+#[test]
+fn burns_raise_what_each_remaining_token_redeems() {
+    let mut e = env_burn(2_000);
+    let b = burn_setup(&mut e);
+    e.deposit(10 * SOL);
+    for leg in 0..LEGS {
+        e.crank(leg, 8 * SOL / 5, 10_000).expect("crank");
+    }
+    let out = SUPPLY / 4; // burn a quarter of the supply at a generous rate
+    let mut c = e.svm.get_sysvar::<solana_clock::Clock>();
+    c.unix_timestamp += 1;
+    e.svm.set_sysvar(&c);
+    burn_crank(&mut e, &b, 2 * SOL, out, out, b.vault_sharp).expect("burn");
+    let live = supply(&e.svm, &e.sharp.pubkey());
+    assert_eq!(live, SUPPLY - out);
+    let held = balance(&e.svm, &e.vaults[0]);
+    let amount = SUPPLY / 10;
+    let h = e.holder(amount);
+    e.redeem(&h, amount, 0).expect("redeem");
+    let got = balance(&e.svm, &h.2[0]);
+    assert_eq!(got, (held as u128 * amount as u128 / live as u128) as u64, "share of the live supply");
+    assert!(got > held / 10, "more than a tenth, because a quarter of the supply is gone");
+}
+
+// ------------------------------------------------------------ redeem haircut
+
+#[test]
+fn redeem_fee_is_fixed_at_initialize_and_capped() {
+    let (mut svm, admin) = base();
+    let (mints, _) = make_mints(&mut svm, &admin);
+    let sharp = make_sharp(&mut svm, &admin, true);
+    let ix = initialize_ix_full(&admin.pubkey(), &sharp.pubkey(), RATES, &mints, 0, 301);
+    expect_custom(send(&mut svm, &[ix], &[&admin, &sharp]), BAD_REDEEM_FEE);
+    assert_eq!(env_full(0, 300).state().redeem_fee_bps, 300);
+    assert_eq!(env_full(0, 0).state().redeem_fee_bps, 0);
+}
+
+#[test]
+fn a_haircut_of_150_bps_stays_in_the_vault_for_those_who_remain() {
+    let mut e = env_full(0, 150);
+    e.deposit(10 * SOL);
+    for leg in 0..4 {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    let amount = SUPPLY / 5 * 2;
+    let h = e.holder(amount);
+    let held: Vec<u64> = (0..LEGS).map(|i| balance(&e.svm, &e.vaults[i])).collect();
+    let sol_before = lamports(&e.svm, &h.0.pubkey());
+    let vault_sol = e.pending();
+    e.redeem(&h, amount, 0).expect("redeem");
+    for i in 0..4 {
+        let share = (held[i] as u128 * 2 / 5) as u64;
+        let want = (share as u128 * 9_850 / 10_000) as u64;
+        assert_eq!(balance(&e.svm, &h.2[i]), want, "leg {i}");
+        assert_eq!(balance(&e.svm, &e.vaults[i]), held[i] - want, "the haircut stayed in the vault");
+        assert!(want < share);
+    }
+    let sol_share = vault_sol / 5 * 2;
+    let sol_want = (sol_share as u128 * 9_850 / 10_000) as u64;
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - sol_before, sol_want);
+    assert_eq!(e.pending(), vault_sol - sol_want);
+    // What is set aside per slot never exceeds the SOL that is there, and the SOL the
+    // haircut kept is split again on the next crank.
+    let v = e.state();
+    assert!(v.owed.iter().sum::<u64>() <= e.pending());
+    let left = v.owed[4];
+    e.crank(4, left, 10_000).expect("crank what is owed");
+    assert!(e.state().owed.iter().sum::<u64>() <= e.pending());
+    assert!(e.state().owed[0] > 0, "kept SOL was re-split across the legs");
+}
+
+#[test]
+fn the_last_holder_out_pays_no_haircut() {
+    let mut e = env_full(0, 150);
+    e.deposit(10 * SOL + 4);
+    for leg in 0..3 {
+        e.crank(leg, 2 * SOL, 10_000).expect("crank");
+    }
+    let a = e.holder(SUPPLY / 2);
+    e.redeem(&a, SUPPLY / 2, 0).expect("first half, with haircut");
+    let rest = supply(&e.svm, &e.sharp.pubkey());
+    let b = e.holder(rest);
+    e.redeem(&b, rest, 0).expect("everything that is left");
+    for i in 0..LEGS {
+        assert_eq!(balance(&e.svm, &e.vaults[i]), 0);
+    }
+    assert_eq!(e.pending(), 0);
+    assert_eq!(supply(&e.svm, &e.sharp.pubkey()), 0);
+    // The second holder got more of leg 0 than the first: the haircut went to them.
+    assert!(balance(&e.svm, &b.2[0]) > balance(&e.svm, &a.2[0]));
+}
