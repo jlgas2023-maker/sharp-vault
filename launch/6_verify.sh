@@ -25,10 +25,15 @@ if [ -n "${NFT_MINT:-}" ]; then
   set -- $(chain acct "$(field "$A" POSITION)"); INFO=$(tool position "$3"); echo "$INFO"
   if [ "$(field "$INFO" UNLOCKED)" = 0 ] && [ "$(field "$INFO" VESTED)" = 0 ]; then echo "PASS liquidity permanently locked"; else echo "OPEN liquidity is not locked (step 5)"; fi
   set -- $(chain acct "$(field "$A" POSITION_NFT_ACCOUNT)")
-  echo "position NFT held by: $(echo "$3" | base64 -d | python3 -c "
-import sys
-B='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-d=sys.stdin.buffer.read()[32:64]; n=int.from_bytes(d,'big'); s=''
-while n: n,r=divmod(n,58); s=B[r]+s
-print('1'*(len(d)-len(d.lstrip(b'\0')))+s)") (fees can be collected only by this wallet)"
+  echo "position NFT held by: $(tool owner-of "$3") (fees can be collected only by this wallet)"
+  if [ -n "${LP_NFT_MINT:-}" ]; then
+    echo; echo "== the vault's own pool position (LP_BPS share of fees, locked on every add)"
+    L=$(tool addresses "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS" "$LP_NFT_MINT")
+    echo "LP=$(field "$L" LP)"
+    echo "waiting to be added: $(chain token-balance "$(field "$L" LP_SHARP)") SHARP units, $(chain token-balance "$(field "$L" LP_WSOL)") lamports"
+    set -- $(chain acct "$(field "$L" POSITION)"); INFO=$(tool position "$3"); echo "$INFO"
+    if [ "$(field "$INFO" UNLOCKED)" = 0 ] && [ "$(field "$INFO" VESTED)" = 0 ]; then echo "PASS nothing in it can be withdrawn"; else echo "FAIL the vault's pool position has unlocked liquidity"; fi
+    set -- $(chain acct "$(field "$L" POSITION_NFT_ACCOUNT)"); H=$(tool owner-of "$3")
+    if [ "$H" = "$(field "$L" LP)" ]; then echo "PASS position NFT held by the program's pool-liquidity address $H"; else echo "FAIL position NFT held by $H"; fi
+  elif [ "$LP_BPS" -gt 0 ]; then echo; echo "TODO the vault's own pool position is not created (step 4b)"; fi
 else echo; echo "TODO pool not created (step 4)"; fi

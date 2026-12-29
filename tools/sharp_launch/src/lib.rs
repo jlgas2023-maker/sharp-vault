@@ -33,6 +33,12 @@ pub const MINT_LEN: usize = 82;
 pub fn ata(wallet: &Pubkey, mint: &Pubkey, program: &Pubkey) -> Pubkey {
     get_associated_token_address_with_program_id(wallet, mint, program)
 }
+pub fn lp_pda(sharp: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[sharp_vault::LP_SEED, sharp.as_ref()], &sharp_vault::id()).0
+}
+pub fn fee_pda(sharp: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[sharp_vault::FEE_SEED, sharp.as_ref()], &sharp_vault::id()).0
+}
 pub fn vault_pda(sharp: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[sharp_vault::VAULT_SEED, sharp.as_ref()], &sharp_vault::id()).0
 }
@@ -174,14 +180,16 @@ pub fn check_metadata(data: &[u8], name: &str, symbol: &str, uri: &str) -> Vec<S
 // ------------------------------------------------------------------ 2. vault
 
 /// Opens the vault (needs the SHARP mint keypair's signature) and creates its token
-/// accounts: the five legs, wrapped SOL, and SHARP (for the buy and burn).
+/// accounts: the five legs, wrapped SOL, and SHARP (for the buy and burn), plus the
+/// lp address's SHARP and wrapped SOL accounts (for the liquidity slot).
 pub fn init_ixs(
     payer: &Pubkey,
     sharp: &Pubkey,
     mints: &[Pubkey; 5],
     programs: &[Pubkey; 5],
-    rates: [u128; 6],
+    rates: [u128; 7],
     burn_bps: u16,
+    lp_bps: u16,
     redeem_fee_bps: u16,
 ) -> Vec<Instruction> {
     let vault = vault_pda(sharp);
@@ -195,7 +203,7 @@ pub fn init_ixs(
     metas.extend(mints.iter().map(|m| AccountMeta::new_readonly(*m, false)));
     let mut ixs = vec![Instruction::new_with_bytes(
         sharp_vault::id(),
-        &sharp_vault::instruction::Initialize { ref_rates: rates, burn_bps, redeem_fee_bps }.data(),
+        &sharp_vault::instruction::Initialize { ref_rates: rates, burn_bps, lp_bps, redeem_fee_bps }.data(),
         metas,
     )];
     for i in 0..5 {
@@ -204,6 +212,15 @@ pub fn init_ixs(
     ixs.push(create_associated_token_account_idempotent(payer, &vault, &WSOL, &TOK));
     ixs.push(create_associated_token_account_idempotent(payer, &vault, sharp, &TOK));
     ixs
+}
+
+/// The lp address's two token accounts. A second transaction at step 3 (the first is full).
+pub fn lp_account_ixs(payer: &Pubkey, sharp: &Pubkey) -> Vec<Instruction> {
+    let lp = lp_pda(sharp);
+    vec![
+        create_associated_token_account_idempotent(payer, &lp, sharp, &TOK),
+        create_associated_token_account_idempotent(payer, &lp, &WSOL, &TOK),
+    ]
 }
 
 /// Burn SHARP for a pro-rata share of the vault, paid in kind to the holder's own
@@ -236,7 +253,10 @@ pub fn redeem_ixs(user: &Pubkey, sharp: &Pubkey, mints: &[Pubkey; 5], programs: 
 /// vault's address lookup table so crank transactions stay under the size limit.
 pub fn vault_addresses(sharp: &Pubkey, mints: &[Pubkey; 5], programs: &[Pubkey; 5]) -> Vec<Pubkey> {
     let vault = vault_pda(sharp);
+    let lp = lp_pda(sharp);
     let mut v = vec![vault, ata(&vault, &WSOL, &TOK), TOK, T22, SYSTEM, sharp_vault::SWAP_PROGRAM_ID, WSOL, *sharp, ata(&vault, sharp, &TOK)];
+    v.push(ata(&lp, sharp, &TOK));
+    v.push(ata(&lp, &WSOL, &TOK));
     for i in 0..5 {
         v.push(ata(&vault, &mints[i], &programs[i]));
         v.push(mints[i]);
@@ -378,6 +398,109 @@ pub fn lock_ix(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, liquidity: u12
     )
 }
 
+// ------------------------------------------------------- 3b. liquidity slot
+
+/// An empty position in the SHARP/SOL pool owned by the vault's lp address. Anyone can
+/// send this (the payer covers the rent); the owner does not sign.
+pub fn lp_position_ix(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> Instruction {
+    let k = pool_keys(sharp, nft_mint);
+    Instruction::new_with_bytes(
+        CP_AMM,
+        &[48, 215, 197, 153, 96, 203, 180, 133],
+        vec![
+            AccountMeta::new_readonly(lp_pda(sharp), false),
+            AccountMeta::new(*nft_mint, true),
+            AccountMeta::new(k.nft_account, false),
+            AccountMeta::new(k.pool, false),
+            AccountMeta::new(k.position, false),
+            AccountMeta::new_readonly(CP_AMM_AUTHORITY, false),
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(T22, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(k.event_authority, false),
+            AccountMeta::new_readonly(CP_AMM, false),
+        ],
+    )
+}
+
+/// Current sqrt price (Q64.64) from the pool account.
+pub fn parse_pool_sqrt_price(data: &[u8]) -> Option<u128> {
+    Some(u128::from_le_bytes(data.get(POOL_SQRT_PRICE_OFFSET..POOL_SQRT_PRICE_OFFSET + 16)?.try_into().ok()?))
+}
+/// 8 (discriminator) + 160 (pool fees) + 6 * 32 (mints, vaults, whitelisted vault,
+/// padding) + 16 + 16 (liquidity, padding) + 4 * 8 + 16 + 16 (min and max sqrt price).
+pub const POOL_SQRT_PRICE_OFFSET: usize = sharp_vault::POOL_SQRT_PRICE_OFFSET;
+
+/// The most liquidity that `sharp_raw` SHARP and `lamports` can pay for at the pool's
+/// current price (full range), a little under so rounding never asks for more.
+pub fn liquidity_for(sqrt_price: u128, sharp_raw: u64, lamports: u64) -> u128 {
+    let p = BigUint::from(sqrt_price);
+    let (min, max) = (BigUint::from(MIN_SQRT_PRICE), BigUint::from(MAX_SQRT_PRICE));
+    let la = BigUint::from(sharp_raw) * &p * &max / (&max - &p);
+    let lb = (BigUint::from(lamports) << 128usize) / (&p - &min);
+    let l = la.min(lb);
+    let l = &l - &l / BigUint::from(1_000_000u32); // one part in a million under
+    l.try_into().unwrap_or(0)
+}
+
+/// The vault's `lp_add`: add `liquidity` to the lp address's position and lock it.
+pub fn lp_add_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, liquidity: u128) -> Instruction {
+    let k = pool_keys(sharp, nft_mint);
+    let lp = lp_pda(sharp);
+    Instruction::new_with_bytes(
+        sharp_vault::id(),
+        &sharp_vault::instruction::LpAdd { liquidity_delta: liquidity }.data(),
+        sharp_vault::accounts::LpAdd {
+            caller: *caller,
+            vault: vault_pda(sharp),
+            lp,
+            pool: k.pool,
+            position: k.position,
+            position_nft_account: k.nft_account,
+            lp_sharp: ata(&lp, sharp, &TOK),
+            lp_wsol: ata(&lp, &WSOL, &TOK),
+            token_a_vault: k.vault_a,
+            token_b_vault: k.vault_b,
+            sharp_mint: *sharp,
+            wsol_mint: WSOL,
+            token_program: TOK,
+            event_authority: k.event_authority,
+            cp_amm_program: CP_AMM,
+        }
+        .to_account_metas(None),
+    )
+}
+
+/// The vault's `claim_lp_fees`: the lp position's fees go into the vault as SOL.
+pub fn claim_lp_fees_ix(caller: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey) -> Instruction {
+    let k = pool_keys(sharp, nft_mint);
+    let lp = lp_pda(sharp);
+    Instruction::new_with_bytes(
+        sharp_vault::id(),
+        &sharp_vault::instruction::ClaimLpFees {}.data(),
+        sharp_vault::accounts::ClaimLpFees {
+            caller: *caller,
+            vault: vault_pda(sharp),
+            lp,
+            fee_account: fee_pda(sharp),
+            pool: k.pool,
+            position: k.position,
+            position_nft_account: k.nft_account,
+            lp_sharp: ata(&lp, sharp, &TOK),
+            token_a_vault: k.vault_a,
+            token_b_vault: k.vault_b,
+            sharp_mint: *sharp,
+            wsol_mint: WSOL,
+            pool_authority: CP_AMM_AUTHORITY,
+            token_program: TOK,
+            system_program: SYSTEM,
+            event_authority: k.event_authority,
+            cp_amm_program: CP_AMM,
+        }
+        .to_account_metas(None),
+    )
+}
+
 // ---------------------------------------------------------------- 4. collect
 
 /// Claim the position's fees (all in SOL) and send them straight to the vault.
@@ -450,7 +573,8 @@ pub fn swap_ix(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sol_in: bool, 
 
 /// The vault's `crank` instruction around a swap instruction built elsewhere (Jupiter's
 /// swap-instructions API, or the mock in tests). `slot` 0..4 buys a leg, 5 is the buy
-/// and burn. The vault is the swap's authority; the program signs for it, so the
+/// and burn, 6 is the liquidity slot (the swap must deliver SHARP to the lp address's
+/// SHARP account). The vault is the swap's authority; the program signs for it, so the
 /// signer flag is cleared here.
 #[allow(clippy::too_many_arguments)]
 pub fn crank_ix(
@@ -481,6 +605,11 @@ pub fn crank_ix(
     if slot == 5 {
         metas.push(AccountMeta::new(ata(&vault, sharp, &TOK), false));
         metas.push(AccountMeta::new(*sharp, false));
+    }
+    if slot == 6 {
+        let lp = lp_pda(sharp);
+        metas.push(AccountMeta::new(ata(&lp, sharp, &TOK), false));
+        metas.push(AccountMeta::new(ata(&lp, &WSOL, &TOK), false));
     }
     metas.extend(swap_accounts.iter().map(|m| AccountMeta {
         pubkey: m.pubkey,
@@ -550,15 +679,17 @@ pub fn parse_jupiter_setup(json: &serde_json::Value, cranker: &Pubkey) -> Vec<In
 
 /// What each slot is owed once the vault's unallocated SOL is split (the same sum the
 /// program does at the start of a crank). `spendable` = vault lamports minus its rent.
-pub fn plan(owed: [u64; 6], burn_bps: u16, spendable: u64) -> [u64; 6] {
+pub fn plan(owed: [u64; 7], burn_bps: u16, lp_bps: u16, spendable: u64) -> [u64; 7] {
     let tracked: u64 = owed.iter().sum();
     let fresh = spendable.saturating_sub(tracked);
     let to_burn = (fresh as u128 * burn_bps as u128 / 10_000) as u64;
-    let share = (fresh - to_burn) / 5;
+    let to_lp = (fresh as u128 * lp_bps as u128 / 10_000) as u64;
+    let share = (fresh - to_burn - to_lp) / 5;
     let mut out = owed;
     for o in out.iter_mut().take(5) {
         *o += share;
     }
     out[5] += to_burn;
+    out[6] += to_lp;
     out
 }

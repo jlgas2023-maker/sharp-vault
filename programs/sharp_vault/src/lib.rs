@@ -7,14 +7,26 @@
 //!   only after the mint authority is gone) fixes the five component mints and a
 //!   starting reference rate per leg.
 //! - Anyone may send SOL to the vault address with a plain transfer.
-//! - `crank` (anyone) splits SOL that has arrived five ways (20% each, tracked per leg
-//!   in `owed`), then swaps one leg's SOL into that leg's token with ONE CPI into the
+//! - `crank` (anyone) splits SOL that has arrived: the burn and liquidity shares first,
+//!   the rest five ways in equal parts (tracked per slot in `owed`), then swaps one leg's SOL into that leg's token with ONE CPI into the
 //!   whitelisted swap program. The bought tokens must land in the vault's own token
 //!   account, the caller's `min_out` must be met, and the price paid must not be worse
 //!   than the on-chain floor (see `floor_rate`).
 //! - Optional buy and burn: a share of incoming SOL (`burn_bps`, fixed at initialize,
 //!   0 to 5000, no setter) is set aside in slot 5. A crank on slot 5 swaps it for
 //!   SHARP into the vault's own SHARP account and burns it in the same instruction.
+//! - Optional liquidity slot: a share of incoming SOL (`lp_bps`, fixed at initialize,
+//!   0 to 5000, burn_bps + lp_bps at most 7000, no setter) is set aside in slot 6. A
+//!   crank on slot 6 swaps part of it for SHARP that lands in a token account owned by
+//!   a second program address ("lp") and wraps the matching SOL into that address's
+//!   wrapped SOL account. `lp_add` (anyone) then adds both to a Meteora DAMM v2 position
+//!   in the SHARP/SOL pool that the lp address owns, and locks what was added for good.
+//!   `lp_add` only runs while the pool's own price is near the slot's reference rate
+//!   (the same floor as the swaps on one side, 8% plus the same hourly loosening on
+//!   the other), so liquidity cannot be added at a price someone has just pushed.
+//!   The lp address never signs a swap. Its position is not part of `redeem`.
+//!   `claim_lp_fees` (anyone) moves that position's fees into the vault as plain SOL,
+//!   where they are split like any other SOL that arrives.
 //! - `redeem` (any holder) burns SHARP and pays the caller that share of everything
 //!   the vault holds: the five tokens in kind plus SOL not yet swapped, less a haircut
 //!   (`redeem_fee_bps`, fixed at initialize, 0 to 300, no setter) that stays in the
@@ -39,7 +51,7 @@ use anchor_spl::token_interface::{self, Burn, Mint, TokenAccount, TokenInterface
 declare_id!("Bbjpf6sj2SofrBCTEmxMqJyTLMhqfBwJ2WGmd9fzTDX7");
 
 /// security.txt (https://github.com/neodyme-labs/solana-security-txt format), embedded
-/// by hand so the build needs no extra crate. Edit SOURCE_CODE before the final build.
+/// by hand so the build needs no extra crate. 
 #[cfg(not(feature = "no-entrypoint"))]
 #[cfg_attr(target_os = "solana", link_section = ".security.txt")]
 #[allow(dead_code)]
@@ -49,16 +61,29 @@ pub static security_txt: &str = concat!(
     "name\0SHARP vault\0",
     "project_url\0https://investwithmeh.io\0",
     "contacts\0link:https://investwithmeh.io\0",
-    "policy\0https://investwithmeh.io/sharp-security.txt\0",
-    "source_code\0https://github.com/REPLACE_ME/sharp-vault\0",
+    "policy\0https://github.com/jlgas2023-maker/sharp-vault/blob/main/SECURITY.md\0",
+    "source_code\0https://github.com/jlgas2023-maker/sharp-vault\0",
     "=======END SECURITY.TXT V1=======\0"
 );
 
 pub const LEGS: usize = 5;
 /// Slot 5 is the buy-and-burn slot (SOL -> SHARP -> burned). Slots 0..5 are the legs.
 pub const BURN_SLOT: usize = 5;
-pub const SLOTS: usize = 6;
+/// Slot 6 is the liquidity slot (SOL -> SHARP + SOL -> locked pool liquidity).
+pub const LP_SLOT: usize = 6;
+pub const SLOTS: usize = 7;
 pub const MAX_BURN_BPS: u16 = 5_000;
+pub const MAX_LP_BPS: u16 = 5_000;
+/// burn_bps + lp_bps may be at most this, so the five legs always get at least 30%.
+pub const MAX_BURN_PLUS_LP_BPS: u16 = 7_000;
+pub const LP_SEED: &[u8] = b"lp";
+pub const FEE_SEED: &[u8] = b"fee";
+/// Meteora DAMM v2. The only program the lp address ever signs for.
+pub const CP_AMM_ID: Pubkey = pubkey!("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
+pub const CP_AMM_AUTHORITY: Pubkey = pubkey!("HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC");
+const IX_ADD_LIQUIDITY: [u8; 8] = [181, 157, 89, 67, 143, 182, 52, 72];
+const IX_PERMANENT_LOCK: [u8; 8] = [165, 176, 125, 6, 231, 171, 186, 213];
+const IX_CLAIM_POSITION_FEE: [u8; 8] = [180, 38, 154, 17, 133, 33, 162, 211];
 pub const MAX_REDEEM_FEE_BPS: u16 = 300;
 pub const VAULT_SEED: &[u8] = b"vault";
 pub const WSOL_MINT: Pubkey = pubkey!("So11111111111111111111111111111111111111112");
@@ -80,6 +105,11 @@ pub const DECAY_BPS_PER_HOUR: u128 = 50;
 pub const MAX_RAISE_BPS: u128 = 500;
 /// Smallest swap per crank: 0.01 SOL. Smaller amounts wait for more SOL.
 pub const MIN_LEG_LAMPORTS: u64 = 10_000_000;
+/// `lp_add` refuses if the pool pays more than this above the slot's reference rate
+/// (8%, loosening like the floor does by 0.5% per hour since the reference was set).
+pub const LP_CEILING_BPS: u128 = 800;
+/// Byte offset of the current sqrt price (u128, Q64.64) in a DAMM v2 pool account.
+pub const POOL_SQRT_PRICE_OFFSET: usize = 456;
 const BPS: u128 = 10_000;
 
 #[program]
@@ -87,10 +117,19 @@ pub mod sharp_vault {
     use super::*;
 
     /// Remaining accounts: the five component mints, in order.
-    /// `ref_rates[5]` is the SHARP per lamport starting rate, used only if `burn_bps > 0`.
-    pub fn initialize(ctx: Context<Initialize>, ref_rates: [u128; SLOTS], burn_bps: u16, redeem_fee_bps: u16) -> Result<()> {
+    /// `ref_rates[5]` and `ref_rates[6]` are the SHARP per lamport starting rates, used
+    /// only if `burn_bps > 0` / `lp_bps > 0`.
+    pub fn initialize(
+        ctx: Context<Initialize>,
+        ref_rates: [u128; SLOTS],
+        burn_bps: u16,
+        lp_bps: u16,
+        redeem_fee_bps: u16,
+    ) -> Result<()> {
         let m = &ctx.accounts.sharp_mint;
         require!(burn_bps <= MAX_BURN_BPS, VaultError::BadBurnBps);
+        require!(lp_bps <= MAX_LP_BPS && burn_bps + lp_bps <= MAX_BURN_PLUS_LP_BPS, VaultError::BadLpBps);
+        require!(lp_bps == 0 || ref_rates[LP_SLOT] > 0, VaultError::ZeroRate);
         require!(redeem_fee_bps <= MAX_REDEEM_FEE_BPS, VaultError::BadRedeemFee);
         require!(burn_bps == 0 || ref_rates[BURN_SLOT] > 0, VaultError::ZeroRate);
         // SHARP must be a plain SPL token (no extensions of any kind).
@@ -137,15 +176,34 @@ pub mod sharp_vault {
         v.burn_bps = burn_bps;
         v.burned = 0;
         v.redeem_fee_bps = redeem_fee_bps;
+        v.lp_bps = lp_bps;
+        let (lp, lp_bump) = Pubkey::find_program_address(&[LP_SEED, v.sharp_mint.as_ref()], &crate::ID);
+        v.lp = lp;
+        v.lp_bump = lp_bump;
+        // The one SHARP/SOL pool the liquidity slot may add to: Meteora's customizable
+        // pool address for this pair (there can only be one).
+        let (hi, lo) = if v.sharp_mint.to_bytes() > WSOL_MINT.to_bytes() {
+            (v.sharp_mint, WSOL_MINT)
+        } else {
+            (WSOL_MINT, v.sharp_mint)
+        };
+        v.pool = Pubkey::find_program_address(&[b"cpool", hi.as_ref(), lo.as_ref()], &CP_AMM_ID).0;
+        v.lp_liquidity = 0;
         Ok(())
     }
 
     /// Swap `amount_in` lamports of leg `leg`'s share into that leg's token.
     ///
     /// Remaining accounts: the five vault token accounts in order (writable), then (for
-    /// `leg` 5 only, the buy and burn) the vault's SHARP account and the SHARP mint, both
-    /// writable, then the accounts of the swap instruction exactly as the swap program
-    /// expects them.
+    /// `leg` 5, the buy and burn) the vault's SHARP account and the SHARP mint, both
+    /// writable, or (for `leg` 6, the liquidity slot) the lp address's SHARP account and
+    /// its wrapped SOL account, both writable, then the accounts of the swap instruction
+    /// exactly as the swap program expects them.
+    ///
+    /// Leg 6: the swap must deliver the SHARP to the lp address's SHARP account.
+    /// `amount_in` may be at most half of what the slot is owed; the program then wraps
+    /// the SOL that pairs with the SHARP now waiting (at the price this swap paid) into
+    /// the lp address's wrapped SOL account. `lp_add` puts both into the pool.
     /// `swap_data` is that instruction's data. The swap must spend exactly `amount_in`
     /// of wrapped SOL from the vault's wrapped SOL account.
     pub fn crank<'info>(
@@ -158,6 +216,8 @@ pub mod sharp_vault {
         let leg = leg as usize;
         require!(leg < SLOTS, VaultError::BadLeg);
         let is_burn = leg == BURN_SLOT;
+        let is_lp = leg == LP_SLOT;
+        let lp_key = ctx.accounts.vault.lp;
         let vault_key = ctx.accounts.vault.key();
         let vault_ai = ctx.accounts.vault.to_account_info();
 
@@ -169,20 +229,24 @@ pub mod sharp_vault {
             let tracked: u64 = v.owed.iter().sum();
             let fresh = pending.saturating_sub(tracked);
             let to_burn = (fresh as u128 * v.burn_bps as u128 / BPS) as u64;
-            let share = (fresh - to_burn) / LEGS as u64;
-            if share > 0 || to_burn > 0 {
+            let to_lp = (fresh as u128 * v.lp_bps as u128 / BPS) as u64;
+            let share = (fresh - to_burn - to_lp) / LEGS as u64;
+            if share > 0 || to_burn > 0 || to_lp > 0 {
                 for o in v.owed[..LEGS].iter_mut() {
                     *o = o.checked_add(share).ok_or(VaultError::Overflow)?;
                 }
                 v.owed[BURN_SLOT] = v.owed[BURN_SLOT].checked_add(to_burn).ok_or(VaultError::Overflow)?;
+                v.owed[LP_SLOT] = v.owed[LP_SLOT].checked_add(to_lp).ok_or(VaultError::Overflow)?;
             }
             require!(amount_in >= MIN_LEG_LAMPORTS, VaultError::TooSmall);
             require!(amount_in <= v.owed[leg], VaultError::NotOwed);
+            // Liquidity slot: at most half is swapped, the rest is there to pair with it.
+            require!(!is_lp || amount_in as u128 * 2 <= v.owed[leg] as u128, VaultError::NotOwed);
         }
 
         // 2. The vault's own token accounts, checked by address.
         let rem = ctx.remaining_accounts;
-        let fixed = if is_burn { LEGS + 2 } else { LEGS };
+        let fixed = if is_burn || is_lp { LEGS + 2 } else { LEGS };
         require!(rem.len() >= fixed, VaultError::BadAccounts);
         let (vaults, swap_accounts) = rem.split_at(fixed);
         let sharp_before = if is_burn {
@@ -194,9 +258,23 @@ pub mod sharp_vault {
             );
             require_keys_eq!(vaults[LEGS + 1].key(), sharp_mint, VaultError::BadMint);
             checked_account(&vaults[LEGS], &token::ID, &vault_key, &sharp_mint)?
+        } else if is_lp {
+            let sharp_mint = ctx.accounts.vault.sharp_mint;
+            require_keys_eq!(
+                vaults[LEGS].key(),
+                get_associated_token_address_with_program_id(&lp_key, &sharp_mint, &token::ID),
+                VaultError::BadVault
+            );
+            require_keys_eq!(
+                vaults[LEGS + 1].key(),
+                get_associated_token_address_with_program_id(&lp_key, &WSOL_MINT, &token::ID),
+                VaultError::BadVault
+            );
+            checked_account(&vaults[LEGS], &token::ID, &lp_key, &sharp_mint)?
         } else {
             0
         };
+        let lp_wsol_before = if is_lp { checked_account(&vaults[LEGS + 1], &token::ID, &lp_key, &WSOL_MINT)? } else { 0 };
         let mut before = [0u64; LEGS];
         {
             let v = &ctx.accounts.vault;
@@ -222,19 +300,9 @@ pub mod sharp_vault {
         //    directly. The runtime only learns of a direct move for accounts that are
         //    passed to the next CPI, so a zero-lamport system transfer carries both the
         //    vault and its wrapped SOL account, then the token program syncs the balance.
-        vault_ai.sub_lamports(amount_in)?;
-        wsol_ai.add_lamports(amount_in)?;
         let cranker_ai = ctx.accounts.cranker.to_account_info();
-        let mut touch = anchor_lang::solana_program::system_instruction::transfer(cranker_ai.key, wsol_ai.key, 0);
-        touch.accounts.push(AccountMeta::new_readonly(vault_key, false));
-        invoke(
-            &touch,
-            &[cranker_ai, wsol_ai.clone(), vault_ai.clone(), ctx.accounts.system_program.to_account_info()],
-        )?;
-        token::sync_native(CpiContext::new(
-            ctx.accounts.token_program.key(),
-            token::SyncNative { account: wsol_ai.clone() },
-        ))?;
+        let system_ai = ctx.accounts.system_program.to_account_info();
+        wrap(&vault_ai, &wsol_ai, &cranker_ai, &system_ai, amount_in)?;
 
         // 4. One CPI into the whitelisted swap program. The vault signs as the owner of
         //    its token accounts and for nothing else.
@@ -276,6 +344,15 @@ pub mod sharp_vault {
             require!(after >= sharp_before, VaultError::VaultTampered);
             out = after - sharp_before;
         }
+        let mut lp_sharp = 0u64;
+        let mut lp_wsol = 0u64;
+        if is_lp {
+            lp_sharp = checked_account(&vaults[LEGS], &token::ID, &lp_key, &sharp_mint)?;
+            require!(lp_sharp >= sharp_before, VaultError::VaultTampered);
+            out = lp_sharp - sharp_before;
+            lp_wsol = checked_account(&vaults[LEGS + 1], &token::ID, &lp_key, &WSOL_MINT)?;
+            require!(lp_wsol >= lp_wsol_before, VaultError::VaultTampered);
+        }
         require!(out > 0 && out >= min_out, VaultError::MinOut);
 
         // 6. Price floor and bookkeeping.
@@ -314,10 +391,219 @@ pub mod sharp_vault {
             )?;
             emit!(Burned { lamports: amount_in, tokens: all, total_burned: total });
         }
+
+        // 8. Liquidity slot: wrap the SOL that pairs with the SHARP now waiting in the lp
+        //    address's account, valued at the price this swap just paid, less what is
+        //    already wrapped there. Never more than the slot still has.
+        if is_lp {
+            let need = lp_sharp as u128 * amount_in as u128 / out as u128;
+            let pair = need.saturating_sub(lp_wsol as u128).min(v.owed[leg] as u128) as u64;
+            if pair > 0 {
+                v.owed[leg] -= pair;
+                wrap(&vault_ai, &vaults[LEGS + 1], &cranker_ai, &system_ai, pair)?;
+            }
+            emit!(LpFunded { lamports_swapped: amount_in, tokens: out, lamports_paired: pair });
+        }
+        Ok(())
+    }
+
+    /// Liquidity slot, second step (anyone): add `liquidity_delta` of pool liquidity to
+    /// a position the lp address owns, paid from the lp address's SHARP and wrapped SOL
+    /// accounts, and lock it permanently in the same instruction. The pool program
+    /// decides how much of each token that liquidity takes at the pool's current price
+    /// and refuses if the accounts hold less; whatever is left stays for the next call.
+    /// Nothing can leave those two accounts any other way.
+    pub fn lp_add(ctx: Context<LpAdd>, liquidity_delta: u128) -> Result<()> {
+        require!(liquidity_delta > 0, VaultError::ZeroAmount);
+        let sharp_mint = ctx.accounts.vault.sharp_mint;
+        let lp_key = ctx.accounts.lp.key();
+        let lp_bump = ctx.accounts.vault.lp_bump;
+        let seeds: &[&[u8]] = &[LP_SEED, sharp_mint.as_ref(), &[lp_bump]];
+        let a = ctx.accounts.lp_sharp.to_account_info();
+        let b = ctx.accounts.lp_wsol.to_account_info();
+        require_keys_eq!(a.key(), get_associated_token_address_with_program_id(&lp_key, &sharp_mint, &token::ID), VaultError::BadVault);
+        require_keys_eq!(b.key(), get_associated_token_address_with_program_id(&lp_key, &WSOL_MINT, &token::ID), VaultError::BadVault);
+        let max_a = checked_account(&a, &token::ID, &lp_key, &sharp_mint)?;
+        let max_b = checked_account(&b, &token::ID, &lp_key, &WSOL_MINT)?;
+        let pool = ctx.accounts.pool.to_account_info();
+        let position = ctx.accounts.position.to_account_info();
+        let nft = ctx.accounts.position_nft_account.to_account_info();
+        let lp = ctx.accounts.lp.to_account_info();
+        let ev = ctx.accounts.event_authority.to_account_info();
+        let amm = ctx.accounts.cp_amm_program.to_account_info();
+        let tp = ctx.accounts.token_program.to_account_info();
+        position_in_pool(&position, &pool.key())?;
+
+        // The pool's own price must be near what the slot's swaps have been paying.
+        {
+            require_keys_eq!(*pool.owner, CP_AMM_ID, VaultError::BadPosition);
+            let sqrt_price = read_u128(&pool.try_borrow_data()?, POOL_SQRT_PRICE_OFFSET)?;
+            let rate = pool_rate(sqrt_price)?;
+            let v = &ctx.accounts.vault;
+            let now = Clock::get()?.unix_timestamp;
+            let (lo, hi) = lp_band(v.ref_rate[LP_SLOT], v.ref_time[LP_SLOT], now);
+            require!(rate >= lo && rate <= hi, VaultError::PoolPriceOff);
+        }
+
+        let mut data = IX_ADD_LIQUIDITY.to_vec();
+        data.extend_from_slice(&liquidity_delta.to_le_bytes());
+        data.extend_from_slice(&max_a.to_le_bytes());
+        data.extend_from_slice(&max_b.to_le_bytes());
+        let add = Instruction {
+            program_id: CP_AMM_ID,
+            accounts: vec![
+                AccountMeta::new(pool.key(), false),
+                AccountMeta::new(position.key(), false),
+                AccountMeta::new(a.key(), false),
+                AccountMeta::new(b.key(), false),
+                AccountMeta::new(ctx.accounts.token_a_vault.key(), false),
+                AccountMeta::new(ctx.accounts.token_b_vault.key(), false),
+                AccountMeta::new_readonly(sharp_mint, false),
+                AccountMeta::new_readonly(WSOL_MINT, false),
+                AccountMeta::new_readonly(nft.key(), false),
+                AccountMeta::new_readonly(lp_key, true),
+                AccountMeta::new_readonly(token::ID, false),
+                AccountMeta::new_readonly(token::ID, false),
+                AccountMeta::new_readonly(ev.key(), false),
+                AccountMeta::new_readonly(CP_AMM_ID, false),
+            ],
+            data,
+        };
+        invoke_signed(
+            &add,
+            &[
+                pool.clone(),
+                position.clone(),
+                a.clone(),
+                b.clone(),
+                ctx.accounts.token_a_vault.to_account_info(),
+                ctx.accounts.token_b_vault.to_account_info(),
+                ctx.accounts.sharp_mint.to_account_info(),
+                ctx.accounts.wsol_mint.to_account_info(),
+                nft.clone(),
+                lp.clone(),
+                tp,
+                ev.clone(),
+                amm.clone(),
+            ],
+            &[seeds],
+        )?;
+
+        let mut data = IX_PERMANENT_LOCK.to_vec();
+        data.extend_from_slice(&liquidity_delta.to_le_bytes());
+        let lock = Instruction {
+            program_id: CP_AMM_ID,
+            accounts: vec![
+                AccountMeta::new(pool.key(), false),
+                AccountMeta::new(position.key(), false),
+                AccountMeta::new_readonly(nft.key(), false),
+                AccountMeta::new_readonly(lp_key, true),
+                AccountMeta::new_readonly(ev.key(), false),
+                AccountMeta::new_readonly(CP_AMM_ID, false),
+            ],
+            data,
+        };
+        invoke_signed(&lock, &[pool.clone(), position.clone(), nft, lp, ev, amm], &[seeds])?;
+
+        // Everything in the position is locked, and the two accounts are still the lp
+        // address's alone.
+        let (unlocked, vested) = {
+            let d = position.try_borrow_data()?;
+            (read_u128(&d, 152)?, read_u128(&d, 168)?)
+        };
+        require!(unlocked == 0 && vested == 0, VaultError::NotLocked);
+        let left_a = checked_account(&a, &token::ID, &lp_key, &sharp_mint)?;
+        let left_b = checked_account(&b, &token::ID, &lp_key, &WSOL_MINT)?;
+        let v = &mut ctx.accounts.vault;
+        v.lp_liquidity = v.lp_liquidity.checked_add(liquidity_delta).ok_or(VaultError::Overflow)?;
+        emit!(LpAdded {
+            liquidity: liquidity_delta,
+            tokens: max_a - left_a,
+            lamports: max_b - left_b,
+            total_liquidity: v.lp_liquidity,
+        });
+        Ok(())
+    }
+
+    /// Anyone: claim the fees of a position the lp address owns and move them into the
+    /// vault as plain SOL. They are split like any other SOL at the next crank. The
+    /// caller fronts the rent of a temporary wrapped SOL account and gets it back in the
+    /// same instruction.
+    pub fn claim_lp_fees(ctx: Context<ClaimLpFees>) -> Result<()> {
+        let sharp_mint = ctx.accounts.vault.sharp_mint;
+        let lp_key = ctx.accounts.lp.key();
+        let lp_bump = ctx.accounts.vault.lp_bump;
+        let seeds: &[&[u8]] = &[LP_SEED, sharp_mint.as_ref(), &[lp_bump]];
+        let a = ctx.accounts.lp_sharp.to_account_info();
+        require_keys_eq!(a.key(), get_associated_token_address_with_program_id(&lp_key, &sharp_mint, &token::ID), VaultError::BadVault);
+        let fee = ctx.accounts.fee_account.to_account_info();
+        let pool = ctx.accounts.pool.to_account_info();
+        let position = ctx.accounts.position.to_account_info();
+        position_in_pool(&position, &pool.key())?;
+        let lp = ctx.accounts.lp.to_account_info();
+        let vault_ai = ctx.accounts.vault.to_account_info();
+
+        let claim = Instruction {
+            program_id: CP_AMM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(CP_AMM_AUTHORITY, false),
+                AccountMeta::new_readonly(pool.key(), false),
+                AccountMeta::new(position.key(), false),
+                AccountMeta::new(a.key(), false),
+                AccountMeta::new(fee.key(), false),
+                AccountMeta::new(ctx.accounts.token_a_vault.key(), false),
+                AccountMeta::new(ctx.accounts.token_b_vault.key(), false),
+                AccountMeta::new_readonly(sharp_mint, false),
+                AccountMeta::new_readonly(WSOL_MINT, false),
+                AccountMeta::new_readonly(ctx.accounts.position_nft_account.key(), false),
+                AccountMeta::new_readonly(lp_key, true),
+                AccountMeta::new_readonly(token::ID, false),
+                AccountMeta::new_readonly(token::ID, false),
+                AccountMeta::new_readonly(ctx.accounts.event_authority.key(), false),
+                AccountMeta::new_readonly(CP_AMM_ID, false),
+            ],
+            data: IX_CLAIM_POSITION_FEE.to_vec(),
+        };
+        invoke_signed(
+            &claim,
+            &[
+                ctx.accounts.pool_authority.to_account_info(),
+                pool,
+                position,
+                a,
+                fee.clone(),
+                ctx.accounts.token_a_vault.to_account_info(),
+                ctx.accounts.token_b_vault.to_account_info(),
+                ctx.accounts.sharp_mint.to_account_info(),
+                ctx.accounts.wsol_mint.to_account_info(),
+                ctx.accounts.position_nft_account.to_account_info(),
+                lp.clone(),
+                ctx.accounts.token_program.to_account_info(),
+                ctx.accounts.event_authority.to_account_info(),
+                ctx.accounts.cp_amm_program.to_account_info(),
+            ],
+            &[seeds],
+        )?;
+
+        // Unwrap: closing the temporary account sends its fees and its rent to the vault.
+        // The rent part goes back to the caller, so the vault gains exactly the fees.
+        let before = vault_ai.lamports();
+        token::close_account(CpiContext::new_with_signer(
+            token::ID,
+            token::CloseAccount { account: fee, destination: vault_ai.clone(), authority: lp },
+            &[seeds],
+        ))?;
+        let got = vault_ai.lamports().saturating_sub(before);
+        let rent = Rent::get()?.minimum_balance(TOKEN_ACCOUNT_LEN).min(got);
+        vault_ai.sub_lamports(rent)?;
+        ctx.accounts.caller.to_account_info().add_lamports(rent)?;
+        emit!(LpFeesClaimed { lamports: got - rent });
         Ok(())
     }
 
     /// Burn `amount` base units of SHARP and receive that share of the vault.
+    /// The locked liquidity position and the lp address's two accounts are not part of
+    /// the vault's payout: redeem never touches them.
     ///
     /// Remaining accounts, three per leg in order: [component mint, caller's token
     /// account, vault token account], then the component token program(s).
@@ -432,6 +718,61 @@ pub fn floor_of(reference: u128) -> u128 {
     reference / BPS * (BPS - TOLERANCE_BPS) + reference % BPS * (BPS - TOLERANCE_BPS) / BPS
 }
 
+/// SHARP base units per lamport (times RATE_SCALE) at a pool sqrt price. The pool's
+/// price is lamports per SHARP base unit, stored as a Q64.64 square root.
+pub fn pool_rate(sqrt_price: u128) -> Result<u128> {
+    require!(sqrt_price > 0, VaultError::BadPosition);
+    // RATE_SCALE * 2^128 / sqrt_price^2, in two divisions so it stays inside a u128.
+    let a = (RATE_SCALE << 64) / sqrt_price;
+    Ok(a.checked_mul(1u128 << 64).ok_or(error!(VaultError::Overflow))? / sqrt_price)
+}
+
+/// The pool rates `lp_add` accepts: from the swap floor up to the ceiling.
+pub fn lp_band(reference: u128, since: i64, now: i64) -> (u128, u128) {
+    let lo = floor_of(decayed_rate(reference, since, now));
+    let secs = now.saturating_sub(since).max(0) as u128;
+    let loosened = (DECAY_BPS_PER_HOUR * secs / 3600).min(BPS);
+    let hi = (reference / BPS).saturating_mul(BPS + LP_CEILING_BPS + loosened);
+    (lo, hi)
+}
+
+const TOKEN_ACCOUNT_LEN: usize = 165;
+
+/// Moves `amount` lamports from the vault into a wrapped SOL account. The vault holds
+/// data, so its lamports are moved directly. The runtime only learns of a direct move
+/// for accounts that are passed to the next CPI, so a zero-lamport system transfer
+/// carries both accounts, then the token program syncs the wrapped balance.
+fn wrap<'info>(
+    vault_ai: &AccountInfo<'info>,
+    wsol_ai: &AccountInfo<'info>,
+    cranker_ai: &AccountInfo<'info>,
+    system_ai: &AccountInfo<'info>,
+    amount: u64,
+) -> Result<()> {
+    vault_ai.sub_lamports(amount)?;
+    wsol_ai.add_lamports(amount)?;
+    let mut touch = anchor_lang::solana_program::system_instruction::transfer(cranker_ai.key, wsol_ai.key, 0);
+    touch.accounts.push(AccountMeta::new_readonly(*vault_ai.key, false));
+    invoke(&touch, &[cranker_ai.clone(), wsol_ai.clone(), vault_ai.clone(), system_ai.clone()])?;
+    token::sync_native(CpiContext::new(token::ID, token::SyncNative { account: wsol_ai.clone() }))?;
+    Ok(())
+}
+
+fn read_u128(data: &[u8], at: usize) -> Result<u128> {
+    let b = data.get(at..at + 16).ok_or(VaultError::BadPosition)?;
+    Ok(u128::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// The position must be a Meteora DAMM v2 position in the vault's one pool. (That the
+/// lp address owns it is enforced by the pool program: it requires the owner of the
+/// position's NFT account to sign, and only the lp address signs.)
+fn position_in_pool(position: &AccountInfo, pool: &Pubkey) -> Result<()> {
+    require_keys_eq!(*position.owner, CP_AMM_ID, VaultError::BadPosition);
+    let d = position.try_borrow_data()?;
+    require!(d.len() >= 200 && d[8..40] == pool.to_bytes(), VaultError::BadPosition);
+    Ok(())
+}
+
 fn share_floor(held: u64, amount: u64, supply: u64) -> Result<u64> {
     let p = (held as u128).checked_mul(amount as u128).ok_or(VaultError::Overflow)?;
     Ok((p / supply as u128) as u64)
@@ -478,6 +819,16 @@ pub struct Vault {
     pub burned: u64,
     /// Haircut on redeem, left in the vault. Set once at initialize.
     pub redeem_fee_bps: u16,
+    /// Share of incoming SOL that becomes locked pool liquidity. Set once at initialize.
+    pub lp_bps: u16,
+    /// The second program address: owns the liquidity position, the SHARP and wrapped
+    /// SOL waiting to be added, and nothing else. It never signs a swap.
+    pub lp: Pubkey,
+    pub lp_bump: u8,
+    /// The SHARP/SOL pool on Meteora DAMM v2 (fixed address for this pair).
+    pub pool: Pubkey,
+    /// Total liquidity added and locked by `lp_add`.
+    pub lp_liquidity: u128,
 }
 
 #[derive(Accounts)]
@@ -516,6 +867,105 @@ pub struct Crank<'info> {
 }
 
 #[derive(Accounts)]
+pub struct LpAdd<'info> {
+    /// Anyone. Pays the transaction fee, nothing else.
+    pub caller: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED, vault.sharp_mint.as_ref()], bump = vault.bump)]
+    pub vault: Account<'info, Vault>,
+    /// CHECK: the lp address; signs only the pool program's add and lock.
+    #[account(address = vault.lp)]
+    pub lp: UncheckedAccount<'info>,
+    /// CHECK: the vault's one pool.
+    #[account(mut, address = vault.pool)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: a position in that pool; checked in the handler and by the pool program.
+    #[account(mut)]
+    pub position: UncheckedAccount<'info>,
+    /// CHECK: the position's NFT account; the pool program requires its owner to sign.
+    pub position_nft_account: UncheckedAccount<'info>,
+    /// CHECK: the lp address's SHARP account; checked in the handler.
+    #[account(mut)]
+    pub lp_sharp: UncheckedAccount<'info>,
+    /// CHECK: the lp address's wrapped SOL account; checked in the handler.
+    #[account(mut)]
+    pub lp_wsol: UncheckedAccount<'info>,
+    /// CHECK: the pool's SHARP vault; checked by the pool program.
+    #[account(mut)]
+    pub token_a_vault: UncheckedAccount<'info>,
+    /// CHECK: the pool's wrapped SOL vault; checked by the pool program.
+    #[account(mut)]
+    pub token_b_vault: UncheckedAccount<'info>,
+    /// CHECK: the SHARP mint.
+    #[account(address = vault.sharp_mint)]
+    pub sharp_mint: UncheckedAccount<'info>,
+    /// CHECK: the wrapped SOL mint.
+    #[account(address = WSOL_MINT)]
+    pub wsol_mint: UncheckedAccount<'info>,
+    pub token_program: Program<'info, token::Token>,
+    /// CHECK: the pool program's event authority; checked by the pool program.
+    pub event_authority: UncheckedAccount<'info>,
+    /// CHECK: Meteora DAMM v2.
+    #[account(address = CP_AMM_ID)]
+    pub cp_amm_program: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimLpFees<'info> {
+    /// Anyone. Fronts the temporary account's rent and gets it back.
+    #[account(mut)]
+    pub caller: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED, vault.sharp_mint.as_ref()], bump = vault.bump)]
+    pub vault: Account<'info, Vault>,
+    /// CHECK: the lp address; signs only the pool program's claim and the close.
+    #[account(address = vault.lp)]
+    pub lp: UncheckedAccount<'info>,
+    /// Temporary wrapped SOL account for the claimed fees; closed into the vault before
+    /// the instruction ends.
+    #[account(
+        init,
+        payer = caller,
+        seeds = [FEE_SEED, vault.sharp_mint.as_ref()],
+        bump,
+        token::mint = wsol_mint,
+        token::authority = lp,
+        token::token_program = token_program
+    )]
+    pub fee_account: Account<'info, token::TokenAccount>,
+    /// CHECK: the vault's one pool.
+    #[account(address = vault.pool)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: a position in that pool; checked in the handler and by the pool program.
+    #[account(mut)]
+    pub position: UncheckedAccount<'info>,
+    /// CHECK: the position's NFT account; the pool program requires its owner to sign.
+    pub position_nft_account: UncheckedAccount<'info>,
+    /// CHECK: the lp address's SHARP account; checked in the handler.
+    #[account(mut)]
+    pub lp_sharp: UncheckedAccount<'info>,
+    /// CHECK: the pool's SHARP vault; checked by the pool program.
+    #[account(mut)]
+    pub token_a_vault: UncheckedAccount<'info>,
+    /// CHECK: the pool's wrapped SOL vault; checked by the pool program.
+    #[account(mut)]
+    pub token_b_vault: UncheckedAccount<'info>,
+    /// CHECK: the SHARP mint.
+    #[account(address = vault.sharp_mint)]
+    pub sharp_mint: UncheckedAccount<'info>,
+    #[account(address = WSOL_MINT)]
+    pub wsol_mint: Account<'info, token::Mint>,
+    /// CHECK: the pool program's authority.
+    #[account(address = CP_AMM_AUTHORITY)]
+    pub pool_authority: UncheckedAccount<'info>,
+    pub token_program: Program<'info, token::Token>,
+    pub system_program: Program<'info, System>,
+    /// CHECK: the pool program's event authority; checked by the pool program.
+    pub event_authority: UncheckedAccount<'info>,
+    /// CHECK: Meteora DAMM v2.
+    #[account(address = CP_AMM_ID)]
+    pub cp_amm_program: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
 pub struct Redeem<'info> {
     #[account(mut)]
     pub user: Signer<'info>,
@@ -544,6 +994,26 @@ pub struct Burned {
 }
 
 #[event]
+pub struct LpFunded {
+    pub lamports_swapped: u64,
+    pub tokens: u64,
+    pub lamports_paired: u64,
+}
+
+#[event]
+pub struct LpAdded {
+    pub liquidity: u128,
+    pub tokens: u64,
+    pub lamports: u64,
+    pub total_liquidity: u128,
+}
+
+#[event]
+pub struct LpFeesClaimed {
+    pub lamports: u64,
+}
+
+#[event]
 pub struct Redeemed {
     pub user: Pubkey,
     pub amount: u64,
@@ -563,7 +1033,7 @@ pub enum VaultError {
     SharpNotFinal,
     #[msg("reference rate must be above zero")]
     ZeroRate,
-    #[msg("leg must be 0 to 5")]
+    #[msg("leg must be 0 to 6")]
     BadLeg,
     #[msg("amount is below the smallest swap")]
     TooSmall,
@@ -587,4 +1057,12 @@ pub enum VaultError {
     BadBurnBps,
     #[msg("redeem_fee_bps must be 0 to 300")]
     BadRedeemFee,
+    #[msg("lp_bps must be 0 to 5000 and burn_bps + lp_bps at most 7000")]
+    BadLpBps,
+    #[msg("not a position in the vault's pool")]
+    BadPosition,
+    #[msg("the position holds liquidity that is not locked")]
+    NotLocked,
+    #[msg("the pool price is too far from the liquidity slot's reference rate")]
+    PoolPriceOff,
 }

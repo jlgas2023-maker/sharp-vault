@@ -11,6 +11,8 @@ edition = "2021"
 rust-version = "1.89.0"
 
 [profile.release]
+# Size first: every byte of the program is paid for in rent at deploy (about 0.007 SOL per KB).
+opt-level = "z"
 overflow-checks = true
 lto = "fat"
 codegen-units = 1

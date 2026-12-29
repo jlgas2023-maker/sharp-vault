@@ -84,6 +84,10 @@ fn main() {
                 println!("VAULT_LEG{i}={}", ata(&vault, &mints[i], &programs[i]));
             }
             println!("METADATA={}", metadata_pda(&sharp));
+            let lp = lp_pda(&sharp);
+            println!("LP={lp}");
+            println!("LP_SHARP={}", ata(&lp, &sharp, &TOK));
+            println!("LP_WSOL={}", ata(&lp, &WSOL, &TOK));
             println!("LOOKUP_ADDRESSES={}", vault_addresses(&sharp, &mints, &programs).iter().map(|k| k.to_string()).collect::<Vec<_>>().join(","));
             if let Some(nft) = a.get(4) {
                 let k = pool_keys(&sharp, &key(nft));
@@ -132,28 +136,73 @@ fn main() {
                 exit(1);
             }
         }
-        // init <payer.json> <mint.json> <blockhash> <mints> <programs> <rates> <burn_bps> <redeem_fee_bps>
+        // init <payer.json> <mint.json> <blockhash> <mints> <programs> <rates> <burn_bps> <lp_bps> <redeem_fee_bps>
         "init" => {
-            need(8);
+            need(9);
             let (payer, mint) = (keypair(&a[1]), keypair(&a[2]));
             let rates: Vec<u128> = a[6].split(',').map(|s| num(s)).collect();
-            let rates: [u128; 6] = rates.try_into().unwrap_or_else(|_| die("need six rates"));
-            let ixs = init_ixs(&payer.pubkey(), &mint.pubkey(), &five(&a[4]), &five(&a[5]), rates, num(&a[7]), num(&a[8]));
+            let rates: [u128; 7] = rates.try_into().unwrap_or_else(|_| die("need seven rates"));
+            let ixs = init_ixs(&payer.pubkey(), &mint.pubkey(), &five(&a[4]), &five(&a[5]), rates, num(&a[7]), num(&a[8]), num(&a[9]));
             emit(&with_budget(400_000, fee, ixs), &[&payer, &mint], &a[3]);
+        }
+        // lp-accounts <payer.json> <blockhash> <sharp>
+        "lp-accounts" => {
+            need(3);
+            let payer = keypair(&a[1]);
+            emit(&with_budget(100_000, fee, lp_account_ixs(&payer.pubkey(), &key(&a[3]))), &[&payer], &a[2]);
+        }
+        // lp-position <payer.json> <nft.json> <blockhash> <sharp>
+        "lp-position" => {
+            need(4);
+            let (payer, nft) = (keypair(&a[1]), keypair(&a[2]));
+            let ix = lp_position_ix(&payer.pubkey(), &key(&a[4]), &nft.pubkey());
+            emit(&with_budget(200_000, fee, vec![ix]), &[&payer, &nft], &a[3]);
+        }
+        // owner-of <token_account_data_b64>: the wallet or address that holds a token account
+        "owner-of" => {
+            need(1);
+            let d = b64(&a[1]);
+            if d.len() < 64 {
+                die("not a token account");
+            }
+            println!("{}", Pubkey::new_from_array(d[32..64].try_into().unwrap()));
+        }
+        // lp-liquidity <pool_data_b64> <sharp_raw> <lamports>
+        "lp-liquidity" => {
+            need(3);
+            let p = parse_pool_sqrt_price(&b64(&a[1])).unwrap_or_else(|| die("not a pool account"));
+            println!("{}", liquidity_for(p, num(&a[2]), num(&a[3])));
+        }
+        // lp-add <caller.json> <blockhash> <sharp> <lp_nft> <liquidity>
+        "lp-add" => {
+            need(5);
+            let payer = keypair(&a[1]);
+            let ix = lp_add_ix(&payer.pubkey(), &key(&a[3]), &key(&a[4]), num(&a[5]));
+            emit(&with_budget(300_000, fee, vec![ix]), &[&payer], &a[2]);
+        }
+        // lp-claim <caller.json> <blockhash> <sharp> <lp_nft>
+        "lp-claim" => {
+            need(4);
+            let payer = keypair(&a[1]);
+            let ix = claim_lp_fees_ix(&payer.pubkey(), &key(&a[3]), &key(&a[4]));
+            emit(&with_budget(300_000, fee, vec![ix]), &[&payer], &a[2]);
         }
         // vault <vault_data_b64> <vault_lamports> <vault_rent>
         "vault" => {
             need(3);
             let v = sharp_vault::Vault::try_deserialize(&mut &b64(&a[1])[..]).unwrap_or_else(|_| die("not a vault account"));
             let spendable = num::<u64>(&a[2]).saturating_sub(num(&a[3]));
-            let owed = plan(v.owed, v.burn_bps, spendable);
+            let owed = plan(v.owed, v.burn_bps, v.lp_bps, spendable);
             println!("SHARP_MINT={}", v.sharp_mint);
             println!("BURN_BPS={}", v.burn_bps);
+            println!("LP_BPS={}", v.lp_bps);
+            println!("LP_LIQUIDITY={}", v.lp_liquidity);
+            println!("POOL={}", v.pool);
             println!("REDEEM_FEE_BPS={}", v.redeem_fee_bps);
             println!("BURNED={}", v.burned);
             println!("SPENDABLE={spendable}");
             println!("MIN_SWAP={}", sharp_vault::MIN_LEG_LAMPORTS);
-            for i in 0..6 {
+            for i in 0..7 {
                 println!("OWED{i}={}", owed[i]);
                 println!("REF_RATE{i}={}", v.ref_rate[i]);
             }
@@ -251,6 +300,6 @@ fn main() {
             need(2);
             println!("{}", rate_from_quote(num(&a[1]), num(&a[2])));
         }
-        _ => die("commands: addresses token check-token init vault pool position lock collect crank rate"),
+        _ => die("commands: addresses token check-token init lp-accounts lp-position lp-liquidity lp-add lp-claim vault pool position lock collect redeem crank ata metadata rate"),
     }
 }

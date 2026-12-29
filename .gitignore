@@ -10,6 +10,7 @@ test-ledger
 # keys and local launch state: never commit
 launch/sharp-mint.json
 launch/position-nft.json
+launch/lp-position-nft.json
 launch/state.env
 *-keypair.json
 *.pw
