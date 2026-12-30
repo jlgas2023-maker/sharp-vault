@@ -17,3 +17,5 @@ launch/state.env
 .env*
 .DS_Store
 launch/cranker.json
+launch/auto.log
+launch/.auto.lock
