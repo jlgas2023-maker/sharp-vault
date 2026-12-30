@@ -58,8 +58,12 @@ def main():
         v = acct(a[0])
         print(0 if v is None else int.from_bytes(base64.b64decode(v[2])[64:72], "little"))
     elif cmd == "largest":  # top token accounts of a mint
-        for r in rpc("getTokenLargestAccounts", [a[0], {"commitment": "confirmed"}])["value"][:5]:
-            print(r["address"], r["amount"])
+        # A listing only, and the public RPC often rate-limits it: never stop the checks over it.
+        try:
+            for r in rpc("getTokenLargestAccounts", [a[0], {"commitment": "confirmed"}])["value"][:5]:
+                print(r["address"], r["amount"])
+        except (Exception, SystemExit) as e:
+            print(f"(holder list not available right now: {str(e)[:80]})")
     elif cmd == "send":  # signed base64 transaction -> signature, waits until confirmed
         sig = rpc("sendTransaction", [a[0], {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}])
         print(f"sent {sig}", file=sys.stderr)

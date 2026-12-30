@@ -14,7 +14,16 @@ if [ -n "${VAULT_ALT:-}" ]; then
   ask "Add the missing addresses?"
 else
   ask "Create the lookup table?"
-  OUT=$(solana address-lookup-table create -u "$RPC" -k "$PAYER"); echo "$OUT"
+  # The table is made from a recent slot. On a public RPC the node that names the slot
+  # can be ahead of the node that checks it ("is not a recent slot"), so use a finalized
+  # slot and try a few times.
+  OUT=""
+  for TRY in 1 2 3 4 5; do
+    OUT=$(solana address-lookup-table create -u "$RPC" -k "$PAYER" --commitment finalized 2>&1) && break
+    echo "try $TRY did not land: $(echo "$OUT" | grep -m1 -i -E "recent slot|error")"; OUT=""; sleep 3
+  done
+  [ -n "$OUT" ] || die "the lookup table could not be made after five tries. Nothing was spent. Run this step again."
+  echo "$OUT"
   TABLE=$(echo "$OUT" | sed -n 's/^Lookup Table Address: //p')
   [ -n "$TABLE" ] || die "could not read the table address"
   save VAULT_ALT "$TABLE"; TODO="$LIST"
