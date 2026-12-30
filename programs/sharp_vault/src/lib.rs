@@ -16,18 +16,22 @@
 //! - Floor for the five stock legs (slots 0 to 4). The program has NO price feed for
 //!   them. Each leg keeps a reference rate. A crank may pay at most 1% below the
 //!   loosened reference. The loosening is 0.5% per hour for the first 20 hours (10%),
-//!   then 2% per day. So the worst a single crank can be is about 11% below the
-//!   reference within the first 20 hours, and 2% more for every further day in which
-//!   nobody made a crank of at least 0.2 SOL at a better price (such a crank winds the
-//!   loosening back to the price it paid). The stored reference never moves down. It
-//!   moves up only by cranks of at least 0.2 SOL, at most 0.5% per step and one step
-//!   per hour. If the market moves further than the band the leg stops buying until
-//!   the loosening catches up or the price comes back; its SOL stays in the vault and
+//!   then 2% per day, and it stops for good at `MAX_TOTAL_DECAY_BPS` (20%). So the
+//!   worst a crank can ever be is about 20.8% below the reference, however long the
+//!   leg has been left alone. A crank at a better price than the loosened reference
+//!   winds the loosening back to the price it paid. Every stock crank is at least
+//!   0.2 SOL, so there is no small crank that spends a leg's SOL without being large
+//!   enough to do that. The stored reference never moves down. It moves up at most
+//!   0.5% per step and one step per hour. If the market moves further than the band
+//!   the leg stops buying until the loosening catches up or the price comes back; past
+//!   the 20% stop it waits for the price to come back. Its SOL stays in the vault and
 //!   stays redeemable.
 //! - Floor for the buy and burn (slot 5) and the liquidity slot (slot 6): the SHARP/SOL
 //!   pool's own price, read from the pool account before the swap. The crank must get
 //!   at least that price less 1.5%, may be at most 0.25% of the pool's SOL depth, and
-//!   the two slots share a cooldown of 150 Solana slots (about a minute).
+//!   the two slots share a cooldown of 150 Solana slots (about a minute). A crank must
+//!   also be at least half of the largest crank the slot could make right now, so a
+//!   dust crank cannot start the cooldown.
 //! - Buy and burn: a share of incoming SOL (`burn_bps`, fixed at initialize, 0 to 5000,
 //!   no setter) is set aside in slot 5. A crank on slot 5 swaps it for SHARP into the
 //!   vault's own SHARP account and burns it in the same instruction.
@@ -37,7 +41,9 @@
 //!   program address ("lp") and wraps the matching SOL into that address's wrapped SOL
 //!   account. `lp_add` (anyone) then adds both to a Meteora DAMM v2 position in the
 //!   SHARP/SOL pool that the lp address owns, and locks what was added for good. One
-//!   call adds at most 0.5% of the pool's liquidity, with the same kind of cooldown.
+//!   call adds at most 0.5% of the pool's liquidity, with the same kind of cooldown,
+//!   and must add at least half of what it could (the cap, or what the two accounts
+//!   can pay for), so a dust add cannot start the cooldown either.
 //!   The lp address never signs a swap. Its positions are not part of `redeem`.
 //!   `claim_lp_fees` (anyone) moves the fees of any position the lp address owns into
 //!   the vault as plain SOL, where they are split like any other SOL that arrives.
@@ -116,21 +122,31 @@ pub const TOLERANCE_BPS: u128 = 100;
 pub const DECAY_BPS_PER_HOUR: u128 = 50;
 /// ... up to this much (10%, reached after 20 hours) ...
 pub const MAX_DECAY_BPS: u128 = 1_000;
-/// ... and after that by this much per day (2%), so that a leg whose market has moved
-/// away for good starts buying again instead of stopping for ever. Set to 0 this
-/// would make the 10% a hard cap.
+/// ... and after that by this much per day (2%), until `MAX_TOTAL_DECAY_BPS`.
 pub const SLOW_DECAY_BPS_PER_DAY: u128 = 200;
-/// The loosening never goes past this in total (90%).
-pub const MAX_TOTAL_DECAY_BPS: u128 = 9_000;
+/// THE CAP ON THE LOOSENING. The loosening of a stock leg's reference never goes past
+/// this in total: 2_000 = 20%, reached 5 days after the first 20 hours. With the 1%
+/// tolerance, no stock crank can ever pay more than about 20.8% under its reference.
+/// The price of the cap: if a stock gets dearer in SOL by more than the cap allows
+/// (about 26%: 1 / (0.80 * 0.99) = 1.263), that leg stops buying until the price comes
+/// back; its SOL waits in the vault and stays redeemable. The same happens if someone
+/// pays to push a reference that far above the market (see README, residual risks).
+/// Any value from MAX_DECAY_BPS (a hard 10% cap, slow valve off) to under 10_000
+/// builds; the tests are written against this constant.
+pub const MAX_TOTAL_DECAY_BPS: u128 = 2_000;
+const _: () = assert!(MAX_TOTAL_DECAY_BPS >= MAX_DECAY_BPS && MAX_TOTAL_DECAY_BPS < BPS);
 /// Stock legs: one step can raise the reference by at most this much (0.5%).
 pub const MAX_RAISE_BPS: u128 = 50;
 /// Stock legs: at least this long between two raises of one leg's reference (1 hour).
 pub const RAISE_GAP_SECS: i64 = 3_600;
 /// Stock legs: only cranks of at least this size (0.2 SOL) move a reference at all.
 pub const REF_MIN_LAMPORTS: u64 = 200_000_000;
-/// Smallest stock leg swap per crank: 0.01 SOL. Smaller amounts wait for more SOL.
-pub const MIN_LEG_LAMPORTS: u64 = 10_000_000;
-/// Smallest burn or liquidity slot swap per crank: 0.001 SOL.
+/// Smallest stock leg swap per crank: the same 0.2 SOL, so every stock crank is large
+/// enough to move the reference and a leg's SOL cannot be spent in small cranks that
+/// leave the loosening running. A leg owed less simply waits for more SOL.
+pub const MIN_LEG_LAMPORTS: u64 = REF_MIN_LAMPORTS;
+/// Smallest burn or liquidity slot swap per crank: 0.001 SOL. On top of this a crank
+/// must be at least half of the largest one the slot could make (see `crank`).
 pub const MIN_POOL_LAMPORTS: u64 = 1_000_000;
 /// Burn and liquidity slots: a crank must get at least the pool's own price less this
 /// (1.5%: the pool's 1% fee, the crank's own price impact, and a little room).
@@ -231,12 +247,17 @@ pub mod sharp_vault {
 
     /// Swap `amount_in` lamports of leg `leg`'s share into that leg's token.
     ///
-    /// Remaining accounts: the five vault token accounts in order (writable), then (for
-    /// `leg` 5, the buy and burn) the vault's SHARP account and the SHARP mint, both
-    /// writable, or (for `leg` 6, the liquidity slot) the lp address's SHARP account and
-    /// its wrapped SOL account, both writable, and for legs 5 and 6 the SHARP/SOL pool
-    /// account, then the accounts of the swap instruction exactly as the swap program
-    /// expects them. No account other than the vault signs inside the swap.
+    /// Remaining accounts: the five vault token accounts in order (writable), then the
+    /// vault's SHARP account (always, so it is checked on every crank), then (for
+    /// `leg` 5, the buy and burn) the SHARP mint, writable, or (for `leg` 6, the
+    /// liquidity slot) the lp address's SHARP account and its wrapped SOL account, both
+    /// writable, and for legs 5 and 6 the SHARP/SOL pool account, then the accounts of
+    /// the swap instruction exactly as the swap program expects them. No account other
+    /// than the vault signs inside the swap.
+    ///
+    /// Size: a stock leg crank is at least `MIN_LEG_LAMPORTS`. A crank on leg 5 or 6 is
+    /// at most 0.25% of the pool's SOL depth and at least half of the smaller of that
+    /// cap and what the slot may spend (all it is owed for leg 5, half for leg 6).
     ///
     /// Leg 6: the swap must deliver the SHARP to the lp address's SHARP account.
     /// `amount_in` may be at most half of what the slot is owed; the program then wraps
@@ -286,35 +307,47 @@ pub mod sharp_vault {
 
         // 2. The vault's own token accounts, checked by address.
         let rem = ctx.remaining_accounts;
-        let fixed = if is_pool { LEGS + 3 } else { LEGS };
+        //    Layout after the five leg accounts: [LEGS] the vault's SHARP account on
+        //    every crank; burn: [LEGS+1] SHARP mint, [LEGS+2] pool; liquidity slot:
+        //    [LEGS+1] lp SHARP, [LEGS+2] lp wrapped SOL, [LEGS+3] pool.
+        let fixed = if is_lp { LEGS + 4 } else if is_burn { LEGS + 3 } else { LEGS + 1 };
         require!(rem.len() >= fixed, VaultError::BadAccounts);
         let (vaults, swap_accounts) = rem.split_at(fixed);
+        let sharp_mint = ctx.accounts.vault.sharp_mint;
+        // The vault's own SHARP account is checked on every crank, like the leg
+        // accounts: still the vault's alone before and after the swap, nothing taken.
+        let own_sharp = &vaults[LEGS];
+        require_keys_eq!(
+            own_sharp.key(),
+            get_associated_token_address_with_program_id(&vault_key, &sharp_mint, &token::ID),
+            VaultError::BadVault
+        );
+        // Only the buy and burn needs it to exist. If it was never created, the other
+        // slots still run, and it is checked after the swap if it exists by then.
+        let own_sharp_existed = is_burn || !own_sharp.data_is_empty();
+        let own_sharp_before =
+            if own_sharp_existed { checked_account(own_sharp, &token::ID, &vault_key, &sharp_mint)? } else { 0 };
+        // Only read when `is_lp`; the `min` keeps the index in range on the other slots.
+        let (lp_sharp_ai, lp_wsol_ai) = (&vaults[(LEGS + 1).min(fixed - 1)], &vaults[(LEGS + 2).min(fixed - 1)]);
         let sharp_before = if is_burn {
-            let sharp_mint = ctx.accounts.vault.sharp_mint;
-            require_keys_eq!(
-                vaults[LEGS].key(),
-                get_associated_token_address_with_program_id(&vault_key, &sharp_mint, &token::ID),
-                VaultError::BadVault
-            );
             require_keys_eq!(vaults[LEGS + 1].key(), sharp_mint, VaultError::BadMint);
-            checked_account(&vaults[LEGS], &token::ID, &vault_key, &sharp_mint)?
+            own_sharp_before
         } else if is_lp {
-            let sharp_mint = ctx.accounts.vault.sharp_mint;
             require_keys_eq!(
-                vaults[LEGS].key(),
+                lp_sharp_ai.key(),
                 get_associated_token_address_with_program_id(&lp_key, &sharp_mint, &token::ID),
                 VaultError::BadVault
             );
             require_keys_eq!(
-                vaults[LEGS + 1].key(),
+                lp_wsol_ai.key(),
                 get_associated_token_address_with_program_id(&lp_key, &WSOL_MINT, &token::ID),
                 VaultError::BadVault
             );
-            checked_account(&vaults[LEGS], &token::ID, &lp_key, &sharp_mint)?
+            checked_account(lp_sharp_ai, &token::ID, &lp_key, &sharp_mint)?
         } else {
             0
         };
-        let lp_wsol_before = if is_lp { checked_account(&vaults[LEGS + 1], &token::ID, &lp_key, &WSOL_MINT)? } else { 0 };
+        let lp_wsol_before = if is_lp { checked_account(lp_wsol_ai, &token::ID, &lp_key, &WSOL_MINT)? } else { 0 };
         let mut before = [0u64; LEGS];
         {
             let v = &ctx.accounts.vault;
@@ -331,7 +364,7 @@ pub mod sharp_vault {
         // Burn and liquidity slots: the pool's own price and depth, read before the swap.
         let pool_floor = if is_pool {
             let v = &ctx.accounts.vault;
-            let pool = &vaults[LEGS + 2];
+            let pool = &vaults[fixed - 1];
             require_keys_eq!(pool.key(), v.pool, VaultError::BadPosition);
             require_keys_eq!(*pool.owner, CP_AMM_ID, VaultError::BadPosition);
             let (sqrt_price, liquidity) = {
@@ -340,13 +373,19 @@ pub mod sharp_vault {
             };
             // SOL depth of the pool at its current price: liquidity * sqrt_price / 2^128.
             let depth = mul_shr128(liquidity, sqrt_price);
-            require!(
-                (amount_in as u128) * BPS <= depth.saturating_mul(POOL_CRANK_CAP_BPS),
-                VaultError::TooBig
-            );
+            let cap = depth.saturating_mul(POOL_CRANK_CAP_BPS) / BPS;
+            require!(amount_in as u128 <= cap, VaultError::TooBig);
             require!(
                 Clock::get()?.slot >= v.pool_crank_slot.saturating_add(POOL_COOLDOWN_SLOTS),
                 VaultError::TooSoon
+            );
+            // A crank starts the cooldown both slots share, so it has to be worth one:
+            // at least half of the largest crank this slot could make right now (what
+            // it may spend, or the cap, whichever is smaller). A dust crank is refused.
+            let may_spend = if is_lp { v.owed[leg] / 2 } else { v.owed[leg] } as u128;
+            require!(
+                (amount_in as u128).checked_mul(2).ok_or(VaultError::Overflow)? >= may_spend.min(cap),
+                VaultError::TooSmall
             );
             scale(pool_rate(sqrt_price)?, BPS - POOL_TOLERANCE_BPS)
         } else {
@@ -385,7 +424,6 @@ pub mod sharp_vault {
         let mut infos: Vec<AccountInfo> = swap_accounts.to_vec();
         infos.push(vault_ai.clone());
         infos.push(ctx.accounts.swap_program.to_account_info());
-        let sharp_mint = ctx.accounts.vault.sharp_mint;
         let bump = ctx.accounts.vault.bump;
         invoke_signed(&ix, &infos, &[&[VAULT_SEED, sharp_mint.as_ref(), &[bump]]])?;
 
@@ -404,18 +442,20 @@ pub mod sharp_vault {
                 }
             }
         }
-        if is_burn {
-            let after = checked_account(&vaults[LEGS], &token::ID, &vault_key, &sharp_mint)?;
-            require!(after >= sharp_before, VaultError::VaultTampered);
-            out = after - sharp_before;
+        if own_sharp_existed || !own_sharp.data_is_empty() {
+            let after = checked_account(own_sharp, &token::ID, &vault_key, &sharp_mint)?;
+            require!(after >= own_sharp_before, VaultError::VaultTampered);
+            if is_burn {
+                out = after - sharp_before;
+            }
         }
         let mut lp_sharp = 0u64;
         let mut lp_wsol = 0u64;
         if is_lp {
-            lp_sharp = checked_account(&vaults[LEGS], &token::ID, &lp_key, &sharp_mint)?;
+            lp_sharp = checked_account(lp_sharp_ai, &token::ID, &lp_key, &sharp_mint)?;
             require!(lp_sharp >= sharp_before, VaultError::VaultTampered);
             out = lp_sharp - sharp_before;
-            lp_wsol = checked_account(&vaults[LEGS + 1], &token::ID, &lp_key, &WSOL_MINT)?;
+            lp_wsol = checked_account(lp_wsol_ai, &token::ID, &lp_key, &WSOL_MINT)?;
             require!(lp_wsol >= lp_wsol_before, VaultError::VaultTampered);
         }
         require!(out > 0 && out >= min_out, VaultError::MinOut);
@@ -434,8 +474,9 @@ pub mod sharp_vault {
             let anchor = v.ref_rate[leg];
             let reference = decayed_rate(anchor, v.ref_time[leg], now);
             require!(rate >= floor_of(reference), VaultError::BelowFloor);
-            // Only a crank of a meaningful size moves the reference, and only to tighten
-            // the floor: small cranks cannot be used to push it around.
+            // Every stock crank is at least REF_MIN_LAMPORTS (MIN_LEG_LAMPORTS is the
+            // same number), so every one that beats the loosened reference tightens the
+            // floor. The size test stays here in case the two constants ever differ.
             if rate > reference && amount_in >= REF_MIN_LAMPORTS {
                 if rate >= anchor {
                     if rate > anchor && now.saturating_sub(v.raise_time[leg]) >= RAISE_GAP_SECS {
@@ -451,7 +492,7 @@ pub mod sharp_vault {
                 }
             }
         }
-        v.owed[leg] -= amount_in;
+        v.owed[leg] = v.owed[leg].checked_sub(amount_in).ok_or(VaultError::Overflow)?;
         emit!(Cranked { leg: leg as u8, lamports: amount_in, tokens: out, rate });
 
         // 7. Buy and burn: everything in the vault's SHARP account is burned now.
@@ -481,8 +522,8 @@ pub mod sharp_vault {
             let need = lp_sharp as u128 * amount_in as u128 / out as u128;
             let pair = need.saturating_sub(lp_wsol as u128).min(v.owed[leg] as u128) as u64;
             if pair > 0 {
-                v.owed[leg] -= pair;
-                wrap(&vault_ai, &vaults[LEGS + 1], &cranker_ai, &system_ai, pair)?;
+                v.owed[leg] = v.owed[leg].checked_sub(pair).ok_or(VaultError::Overflow)?;
+                wrap(&vault_ai, lp_wsol_ai, &cranker_ai, &system_ai, pair)?;
             }
             emit!(LpFunded { lamports_swapped: amount_in, tokens: out, lamports_paired: pair });
         }
@@ -495,6 +536,12 @@ pub mod sharp_vault {
     /// decides how much of each token that liquidity takes at the pool's current price
     /// and refuses if the accounts hold less; whatever is left stays for the next call.
     /// Nothing can leave those two accounts any other way.
+    ///
+    /// A call starts the cooldown for the next add, so it has to be worth one: it must
+    /// add at least half of the cap, or take at least half of what waits in one of the
+    /// two accounts (the pool takes both tokens in a fixed proportion, so that is half
+    /// of everything the accounts can pay for). The amounts are the pool program's own,
+    /// read from the accounts after the add; nothing the caller says is relied on.
     pub fn lp_add(ctx: Context<LpAdd>, liquidity_delta: u128) -> Result<()> {
         require!(liquidity_delta > 0, VaultError::ZeroAmount);
         let sharp_mint = ctx.accounts.vault.sharp_mint;
@@ -516,13 +563,16 @@ pub mod sharp_vault {
         let tp = ctx.accounts.token_program.to_account_info();
         position_in_pool(&position, &pool.key())?;
 
+        let add_cap;
         // Small steps, spaced out: one call adds at most 0.5% of the pool's liquidity.
         // Adding at a price someone has just pushed costs the position only a
         // second-order amount, and at this size less than the pusher pays in pool fees.
         {
             require_keys_eq!(*pool.owner, CP_AMM_ID, VaultError::BadPosition);
             let liquidity = read_u128(&pool.try_borrow_data()?, POOL_LIQUIDITY_OFFSET)?;
-            require!(liquidity_delta <= liquidity / BPS * LP_ADD_CAP_BPS, VaultError::TooBig);
+            let cap = liquidity / BPS * LP_ADD_CAP_BPS;
+            require!(liquidity_delta <= cap, VaultError::TooBig);
+            add_cap = cap;
             let slot = Clock::get()?.slot;
             let v = &mut ctx.accounts.vault;
             require!(slot >= v.lp_add_slot.saturating_add(POOL_COOLDOWN_SLOTS), VaultError::TooSoon);
@@ -598,12 +648,22 @@ pub mod sharp_vault {
         require!(unlocked == 0 && vested == 0, VaultError::NotLocked);
         let left_a = checked_account(&a, &token::ID, &lp_key, &sharp_mint)?;
         let left_b = checked_account(&b, &token::ID, &lp_key, &WSOL_MINT)?;
+        let used_a = max_a.checked_sub(left_a).ok_or(VaultError::VaultTampered)?;
+        let used_b = max_b.checked_sub(left_b).ok_or(VaultError::VaultTampered)?;
+        // Not a dust add: at least half of the cap, or at least half of what one of the
+        // two accounts held went into the pool.
+        require!(
+            liquidity_delta >= add_cap - add_cap / 2
+                || (used_a > 0 && used_a as u128 * 2 >= max_a as u128)
+                || (used_b > 0 && used_b as u128 * 2 >= max_b as u128),
+            VaultError::TooSmall
+        );
         let v = &mut ctx.accounts.vault;
         v.lp_liquidity = v.lp_liquidity.checked_add(liquidity_delta).ok_or(VaultError::Overflow)?;
         emit!(LpAdded {
             liquidity: liquidity_delta,
-            tokens: max_a - left_a,
-            lamports: max_b - left_b,
+            tokens: used_a,
+            lamports: used_b,
             total_liquidity: v.lp_liquidity,
         });
         Ok(())
@@ -819,7 +879,7 @@ pub fn scale(x: u128, bps: u128) -> u128 {
 const FAST_SECS: u128 = MAX_DECAY_BPS * 3600 / DECAY_BPS_PER_HOUR;
 
 /// A stock leg's reference after loosening since `since`: 0.5% per hour for the first
-/// 20 hours (10%), then 2% per day, never more than 90% in total.
+/// 20 hours (10%), then 2% per day, never more than `MAX_TOTAL_DECAY_BPS` in total.
 pub fn decayed_rate(reference: u128, since: i64, now: i64) -> u128 {
     let secs = now.saturating_sub(since).max(0) as u128;
     let full = BPS * 3600;
@@ -1168,7 +1228,7 @@ pub enum VaultError {
     ZeroRate,
     #[msg("leg must be 0 to 6")]
     BadLeg,
-    #[msg("amount is below the smallest swap")]
+    #[msg("amount is below the smallest step allowed right now")]
     TooSmall,
     #[msg("amount is more than this leg is owed")]
     NotOwed,

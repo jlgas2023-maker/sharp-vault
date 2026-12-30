@@ -594,6 +594,7 @@ fn pool_math_matches_the_seed() {
 // ------------------------------------------------------------ liquidity slot
 // Real Meteora DAMM v2 program; the swap leg uses the mock (test build of the vault).
 
+const TOO_SMALL: u32 = 6006;
 const BELOW_FLOOR: u32 = 6012;
 const ZERO_AMOUNT: u32 = 6013;
 const BAD_POSITION: u32 = 6018;
@@ -923,9 +924,10 @@ fn pool_slot_cranks_are_priced_off_the_pool_capped_and_spaced() {
 
     let liq = l.full_liquidity();
     assert_eq!(custom(&l.lp_add_now(info.lp_add_cap() + 1)), Some(TOO_BIG));
-    l.lp_add_now(liq / 2).expect("add");
+    l.lp_add_now(liq * 3 / 4).expect("add");
     assert_eq!(custom(&l.lp_add_now(liq / 4)), Some(TOO_SOON));
-    l.lp_add(liq / 4).expect("add after the cooldown");
+    let rest = l.full_liquidity();
+    l.lp_add(rest).expect("add after the cooldown");
 
     // The price moves up (someone buys): a crank at the new price goes through at once.
     l.pump(SOL / 2);
@@ -1035,7 +1037,7 @@ fn redeem_pays_nothing_from_the_lp_address() {
     l.deposit(3 * SOL);
     l.lp_crank(SOL / 100).expect("lp crank");
     let liq = l.full_liquidity();
-    l.lp_add(liq / 2).expect("partial add");
+    l.lp_add(liq * 3 / 4).expect("partial add");
     let (waiting, position) = (l.lp_balances(), l.lp_position());
     assert!(waiting.0 > 0 && waiting.1 > 0);
     // SHARP delivered to the vault's own account instead does not count for this slot.
@@ -1058,4 +1060,202 @@ fn redeem_pays_nothing_from_the_lp_address() {
     assert_eq!(l.lp_balances(), waiting);
     assert_eq!(l.lp_position(), position);
     assert_eq!(lamports(&l.p.svm, &lp_pda(&sharp)), 0);
+}
+
+/// Review 2, finding 3, the other way round: an `lp_add` of one unit (or of anything
+/// under half of what the accounts can pay for) is refused, moves nothing and does not
+/// start the 150-slot wait, so the real add goes through straight after it.
+#[test]
+fn r2_3_a_dust_lp_add_is_refused_and_cannot_block_the_real_add() {
+    let mut l = launch_lp(SOL / 5);
+    l.deposit(3 * SOL);
+    l.lp_crank(SOL / 100).expect("lp crank");
+    let want = l.full_liquidity();
+    let before = (l.lp_balances(), l.vault().lp_add_slot);
+    for dust in [1, want / 1_000, want / 2 - want / 1_000] {
+        assert_eq!(custom(&l.lp_add(dust)), Some(TOO_SMALL), "an add of {dust} of {want}");
+        assert_eq!((l.lp_balances(), l.vault().lp_add_slot), before, "a refused add changes nothing");
+        assert_eq!(l.lp_position(), (0, 0, 0, 0));
+    }
+    l.lp_add_now(want).expect("the real add, in the same slot as the last refused one");
+    assert_eq!(l.vault().lp_liquidity, want);
+    assert_eq!(l.lp_position(), (0, 0, 0, want));
+}
+
+/// The smallest add the program takes, at its edges. Just over half of what the lp
+/// accounts can pay for passes; the rest passes after the wait (the largest add there
+/// is always passes, so the rule can always be met). With more waiting than one add may
+/// carry, half the cap is the line. What a dust-only account allows is measured last.
+#[test]
+fn the_lp_add_minimum_can_always_be_met() {
+    let mut l = launch_lp(SOL / 5);
+    l.deposit(3 * SOL);
+    l.lp_crank(SOL / 100).expect("lp crank");
+    let full = l.full_liquidity();
+    assert!(full < l.p.info().lp_add_cap() / 2, "this case is about the accounts, not the cap");
+    l.lp_add(full / 2 + full / 1_000).expect("just over half");
+    let rest = l.full_liquidity();
+    assert_eq!(custom(&l.lp_add(rest / 2 - rest / 1_000)), Some(TOO_SMALL));
+    l.lp_add(rest).expect("all that is left");
+
+    // Three cranks at the cap put more at the lp address than one add may carry.
+    for _ in 0..3 {
+        let cap = l.p.info().crank_cap();
+        l.lp_crank(cap).expect("crank at the cap");
+    }
+    let (full, cap) = (l.full_liquidity(), l.p.info().lp_add_cap());
+    assert!(full > cap, "{full} waiting, one add carries {cap}");
+    assert_eq!(custom(&l.lp_add(full)), Some(TOO_BIG));
+    let half = cap - cap / 2;
+    assert_eq!(custom(&l.lp_add(half - 1)), Some(TOO_SMALL));
+    let slot = l.vault().lp_add_slot;
+    l.lp_add(half).expect("half the cap");
+    assert!(l.vault().lp_add_slot > slot);
+    let cap = l.p.info().lp_add_cap();
+    l.lp_add(cap.min(l.full_liquidity())).expect("at the cap");
+    let rest = l.full_liquidity();
+    l.lp_add(rest.min(l.p.info().lp_add_cap())).expect("the rest");
+
+    // What is left now is rounding dust in one account. An add of that dust is the
+    // largest add there is, so it passes and starts one wait: about a minute, and
+    // each one uses up at least half of the dust, so it cannot be repeated for long.
+    let (a, b) = l.lp_balances();
+    let mut dust_adds = 0;
+    loop {
+        let d = l.full_liquidity();
+        if d == 0 || l.lp_add(d).is_err() {
+            break;
+        }
+        dust_adds += 1;
+        assert!(dust_adds < 40, "dust adds do not end");
+    }
+    println!("left at the lp address after the adds: {a} SHARP units, {b} lamports; dust adds that passed after that: {dust_adds}");
+    // The next real crank and add are not held up for longer than the one wait.
+    l.lp_crank(SOL / 100).expect("crank after the dust");
+    let real = l.full_liquidity();
+    l.lp_add(real).expect("the real add after the dust adds");
+}
+
+/// collect_fees.sh sends the fee claim and the cranks as ONE transaction. This builds
+/// it the way the tool does (compute budget, both claims, then cranks, with the vault's
+/// lookup table), measures how many mock-swap cranks fit, sends the largest that does,
+/// and shows that a failing crank takes the claim down with it.
+#[test]
+fn claim_and_cranks_go_in_one_transaction() {
+    let mut l = launch_lp(SOL / 5);
+    let sharp = l.sharp();
+    let vault = vault_pda(&sharp);
+    let (mints, programs) = (l.p.mints, l.p.programs);
+    // Fees to claim: enough that every stock leg is owed 0.2 SOL or more.
+    l.p.trade(250 * SOL);
+    let josh = l.p.josh.insecure_clone();
+    for i in 0..5 {
+        let mk = spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&josh.pubkey(), &l.mock_pool, &mints[i], &programs[i]);
+        let to = ata(&l.mock_pool, &mints[i], &programs[i]);
+        let fill = if programs[i] == T22 {
+            spl_token_2022_interface::instruction::mint_to(&T22, &mints[i], &to, &josh.pubkey(), &[], u64::MAX / 4).unwrap()
+        } else {
+            spl_token_interface::instruction::mint_to(&TOK, &mints[i], &to, &josh.pubkey(), &[], u64::MAX / 4).unwrap()
+        };
+        send(&mut l.p.svm, &[mk, fill], &[&josh]).expect("mock inventory");
+    }
+    let table = Keypair::new().pubkey();
+    let addresses = vault_addresses(&sharp, &mints, &programs);
+    let mut d = vec![0u8; 56];
+    d[0] = 1;
+    d[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+    for a in &addresses {
+        d.extend_from_slice(a.as_ref());
+    }
+    l.p.svm.set_account(table, solana_account::Account { lamports: SOL, data: d, owner: ALT_PROGRAM, executable: false, rent_epoch: 0 }).unwrap();
+    skip(&mut l.p.svm);
+    let lookups = [AddressLookupTableAccount { key: table, addresses }];
+
+    // What the vault will be owed once the claim has landed: the script learns the
+    // claim's size from a simulation; here it is read from a throwaway copy of the claim.
+    let cranker = Keypair::new();
+    l.p.svm.airdrop(&cranker.pubkey(), SOL).unwrap();
+    let claims = vec![claim_launch_fees_ix(&cranker.pubkey(), &sharp, &l.p.nft.pubkey()), claim_lp_fees_ix(&cranker.pubkey(), &sharp, &l.lp_nft.pubkey())];
+    let rent = l.p.svm.minimum_balance_for_rent_exemption(l.p.svm.get_account(&vault).unwrap().data.len());
+    let before = lamports(&l.p.svm, &vault);
+    let msg = Message::new_with_blockhash(&claims, Some(&cranker.pubkey()), &l.p.svm.latest_blockhash());
+    let sim = l.p.svm.simulate_transaction(VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&cranker]).unwrap()).expect("simulated claim");
+    let after = sim.post_accounts.iter().find(|(k, _)| *k == vault).map(|(_, a)| solana_account::ReadableAccount::lamports(a)).unwrap();
+    assert_eq!(lamports(&l.p.svm, &vault), before, "a simulation moves nothing");
+    let v = l.vault();
+    let owed = plan(v.owed, v.burn_bps, v.lp_bps, after - rent);
+    println!("the claim will bring {} lamports; owed after it: {owed:?}", after - before);
+    assert!(owed[..5].iter().all(|o| *o >= sharp_vault::MIN_LEG_LAMPORTS));
+
+    let rate = sharp_vault::RATE_SCALE / 10;
+    let crank = |slot: u8, amount: u64, delivers: bool, l: &Lp| -> Instruction {
+        let (mint, program, to, out) = if slot == 6 {
+            (sharp, TOK, l.lp_sharp(), l.out_at(amount, 9_900))
+        } else {
+            let i = slot as usize;
+            (mints[i], programs[i], ata(&vault, &mints[i], &programs[i]), (amount as u128 * rate / sharp_vault::RATE_SCALE) as u64)
+        };
+        let metas = vec![
+            AccountMeta::new_readonly(vault, true),
+            AccountMeta::new_readonly(l.mock_pool, false),
+            AccountMeta::new_readonly(TOK, false),
+            AccountMeta::new_readonly(WSOL, false),
+            AccountMeta::new(ata(&vault, &WSOL, &TOK), false),
+            AccountMeta::new(ata(&l.mock_pool, &WSOL, &TOK), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(ata(&l.mock_pool, &mint, &program), false),
+            AccountMeta::new(to, false),
+            AccountMeta::new_readonly(program, false),
+        ];
+        let data = mock_swap::instruction::Run { ops: vec![Op::Take(amount), Op::Give(if delivers { out } else { out / 2 })] }.data();
+        crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, slot, amount, out, &mock_swap::id(), &metas, data).unwrap()
+    };
+    // Stock legs first, then one of the two pool slots (they share a wait).
+    let lp_amount = (owed[6] / 2).min(l.p.info().crank_cap());
+    let mut cranks: Vec<Instruction> = (0..5u8).map(|i| crank(i, owed[i as usize], true, &l)).collect();
+    cranks.push(crank(6, lp_amount, true, &l));
+    let build = |n: usize, cranks: &[Instruction], svm: &LiteSVM| {
+        let mut ixs = vec![compute_limit(1_400_000), compute_price(50_000)];
+        ixs.extend_from_slice(&claims);
+        ixs.extend_from_slice(&cranks[..n]);
+        compile_v0(&cranker.pubkey(), &ixs, &lookups, svm.latest_blockhash(), 1)
+    };
+    l.p.svm.expire_blockhash();
+    let mut fits = 0;
+    for n in 0..=cranks.len() {
+        match build(n, &cranks, &l.p.svm) {
+            Ok((_, bytes, locks)) => {
+                println!("claim (both positions) + {n} mock cranks: {bytes} bytes of 1232, {locks} accounts of 64");
+                fits = n;
+            }
+            Err(e) => println!("claim (both positions) + {n} mock cranks: does not fit ({e})"),
+        }
+    }
+    assert!(fits >= 1, "the claim and at least one crank must fit");
+
+    // A crank that fails takes the claim with it: nothing lands.
+    let mut bad = cranks.clone();
+    bad[fits - 1] = if fits == 6 { crank(6, lp_amount, false, &l) } else { crank((fits - 1) as u8, owed[fits - 1], false, &l) };
+    let (msg, _, _) = build(fits, &bad, &l.p.svm).unwrap();
+    let r = l.p.svm.send_transaction(VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&cranker]).unwrap());
+    assert!(r.is_err(), "a crank that delivers half fails the whole transaction");
+    assert_eq!(lamports(&l.p.svm, &vault), before, "and the claim did not land either");
+
+    l.p.svm.expire_blockhash();
+    let (msg, bytes, locks) = build(fits, &cranks, &l.p.svm).unwrap();
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&cranker]).unwrap();
+    assert_eq!(bincode::serialize(&tx).unwrap().len(), bytes, "the size the builder reports is the size on the wire");
+    match l.p.svm.send_transaction(tx) {
+        Err(e) => panic!("claim + cranks: {:?}\n{:#?}", e.err, e.meta.logs),
+        Ok(m) => println!("sent claim + {fits} cranks: {bytes} bytes, {locks} accounts, {} compute units", m.compute_units_consumed),
+    }
+    let v = l.vault();
+    for i in 0..fits.min(5) {
+        assert_eq!(v.owed[i], 0, "leg {i} was swapped in the claim's own transaction");
+        assert_eq!(balance(&l.p.svm, &ata(&vault, &mints[i], &programs[i])), (owed[i] as u128 * rate / sharp_vault::RATE_SCALE) as u64);
+    }
+    if fits == 6 {
+        assert_eq!(v.owed[6], owed[6] - 2 * lp_amount);
+    }
+    assert_eq!(v.owed[5], owed[5]);
 }

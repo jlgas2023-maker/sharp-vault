@@ -121,11 +121,13 @@ check_token() {
   tool check-token "$mo" "$mdata" "$1" "$3" "$TOKEN_NAME" "$TOKEN_SYMBOL" "$TOKEN_URI" "$DECIMALS" "$(units "$SUPPLY" "$DECIMALS")" \
     || die "token checks failed. Do not go on to the next step."
 }
-# vault_info -> K=V lines for the vault (after splitting any unallocated SOL)
+# vault_info [LAMPORTS] -> K=V lines for the vault (after splitting any unallocated SOL).
+# With LAMPORTS: as it will be once the vault holds that much (a fee claim about to land).
 vault_info() {
+  local lamports="${1:-}"
   local vault v
   vault=$(field "$(tool addresses "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS")" VAULT)
   v=$(chain acct "$vault"); [ "$v" != MISSING ] || die "the vault is not open yet (step 3)"
   set -- $v
-  tool vault "$3" "$2" "$(chain rent "$(echo "$3" | base64 -d | wc -c | tr -d ' ')")" "$(chain now)"
+  tool vault "$3" "${lamports:-$2}" "$(chain rent "$(echo "$3" | base64 -d | wc -c | tr -d ' ')")" "$(chain now)"
 }

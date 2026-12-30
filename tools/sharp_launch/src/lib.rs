@@ -263,8 +263,35 @@ pub fn vault_addresses(sharp: &Pubkey, mints: &[Pubkey; 5], programs: &[Pubkey; 
         v.push(mints[i]);
     }
     v.push(sharp_vault::id());
+    // What a fee claim names, so a claim and cranks fit in one transaction.
+    let k = pool_keys(sharp, &Pubkey::default());
+    v.extend_from_slice(&[lp, fee_pda(sharp), k.vault_a, k.vault_b, k.event_authority, CP_AMM, CP_AMM_AUTHORITY]);
     v
 }
+
+/// One versioned transaction from `ixs` with the given lookup tables. Returns the
+/// message, its size on the wire with `signers` signatures, and how many accounts it
+/// locks. `Err` if it is over the network's limits (1232 bytes, 64 accounts).
+pub fn compile_v0(
+    payer: &Pubkey,
+    ixs: &[Instruction],
+    lookups: &[solana_message::AddressLookupTableAccount],
+    blockhash: solana_hash::Hash,
+    signers: usize,
+) -> Result<(solana_message::v0::Message, usize, usize), String> {
+    let msg = solana_message::v0::Message::try_compile(payer, ixs, lookups, blockhash).map_err(|e| format!("cannot build the transaction: {e}"))?;
+    let locks = msg.account_keys.len() + msg.address_table_lookups.iter().map(|l| l.writable_indexes.len() + l.readonly_indexes.len()).sum::<usize>();
+    let bytes = 1 + 64 * signers + bincode::serialize(&solana_message::VersionedMessage::V0(msg.clone())).map_err(|e| e.to_string())?.len();
+    if locks > MAX_TX_ACCOUNTS {
+        return Err(format!("{locks} accounts, the limit is {MAX_TX_ACCOUNTS}"));
+    }
+    if bytes > MAX_TX_BYTES {
+        return Err(format!("{bytes} bytes, the limit is {MAX_TX_BYTES}"));
+    }
+    Ok((msg, bytes, locks))
+}
+pub const MAX_TX_BYTES: usize = 1232;
+pub const MAX_TX_ACCOUNTS: usize = 64;
 
 /// Addresses stored in a lookup table account (56-byte header, then 32 bytes each).
 pub fn parse_alt(data: &[u8]) -> Vec<Pubkey> {
@@ -811,8 +838,10 @@ pub fn crank_ix(
     for i in 0..5 {
         metas.push(AccountMeta::new(ata(&vault, &mints[i], &programs[i]), false));
     }
+    // The vault's own SHARP account goes with every crank; the program checks it each time.
+    let own_sharp = ata(&vault, sharp, &TOK);
+    metas.push(if slot == 5 { AccountMeta::new(own_sharp, false) } else { AccountMeta::new_readonly(own_sharp, false) });
     if slot == 5 {
-        metas.push(AccountMeta::new(ata(&vault, sharp, &TOK), false));
         metas.push(AccountMeta::new(*sharp, false));
     }
     if slot == 6 {

@@ -8,7 +8,7 @@ UA = {"Content-Type": "application/json", "User-Agent": "sharp-launch/1.0"}
 
 
 def http(url, body=None):
-    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=UA)
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=UA if body is not None else {"User-Agent": UA["User-Agent"], "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())
 
@@ -109,6 +109,71 @@ def main():
                     sys.exit(f"lookup table {k} not found")
                 out[k] = v["data"][0]
         json.dump(out, open(a[1], "w"))
+    elif cmd == "tables-many":  # OUT_FILE EXTRA_TABLE_OR_EMPTY JUP_FILE... -> { table: data_b64 } for all of them
+        want = [a[1]] if a[1] else []
+        for f in a[2:]:
+            for t in json.load(open(f)).get("addressLookupTableAddresses", []):
+                if t not in want:
+                    want.append(t)
+        out = {}
+        if want:
+            vals = rpc("getMultipleAccounts", [want, {"encoding": "base64", "commitment": "confirmed"}])["value"]
+            for k, v in zip(want, vals):
+                if v is None:
+                    sys.exit(f"lookup table {k} not found")
+                out[k] = v["data"][0]
+        json.dump(out, open(a[0], "w"))
+    elif cmd == "simulate":  # TX_B64 [ACCOUNT] -> runs it on the node WITHOUT sending it; prints ACCOUNT's lamports afterwards
+        cfg = {"encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "confirmed"}
+        if len(a) > 1:
+            cfg["accounts"] = {"encoding": "base64", "addresses": [a[1]]}
+        v = rpc("simulateTransaction", [a[0], cfg])["value"]
+        if v.get("err"):
+            print("\n".join((v.get("logs") or [])[-6:]), file=sys.stderr)
+            sys.exit(f"would fail: {json.dumps(v['err'])[:200]}")
+        if len(a) > 1:
+            acc = (v.get("accounts") or [None])[0]
+            if acc is None:
+                sys.exit(f"{a[1]} not found")
+            print(acc["lamports"])
+        else:
+            print(v.get("unitsConsumed", 0))
+    elif cmd == "ref-out":  # MINT LAMPORTS -> UNITS SOURCE TOKEN_USD SOL_USD
+        # What LAMPORTS of SOL is worth in MINT's base units at a price that does not
+        # come from Jupiter: the deepest pool DexScreener lists, else GeckoTerminal.
+        wsol = "So11111111111111111111111111111111111111112"
+        v = acct(a[0])
+        if v is None:
+            sys.exit(f"{a[0]} not found")
+        decimals = base64.b64decode(v[2])[44]
+
+        def dexscreener(mint):
+            pairs = http(f"https://api.dexscreener.com/tokens/v1/solana/{mint}")
+            best = max(
+                (p for p in pairs if p.get("baseToken", {}).get("address") == mint and p.get("priceUsd")),
+                key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0),
+            )
+            return float(best["priceUsd"])
+
+        def gecko(mint):
+            j = http(f"https://api.geckoterminal.com/api/v2/simple/networks/solana/token_price/{mint}")
+            return float(j["data"]["attributes"]["token_prices"][mint])
+
+        errors = []
+        for name, fn in (("DexScreener", dexscreener), ("GeckoTerminal", gecko)):
+            try:
+                token, sol = fn(a[0]), fn(wsol)
+                if token > 0 and sol > 0:
+                    print(int(int(a[1]) / 1e9 * sol / token * 10**decimals), name, f"{token:.6g}", f"{sol:.6g}")
+                    return
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+        sys.exit("no independent price: " + "; ".join(errors)[:400])
+    elif cmd == "spread":  # A B C... -> largest gap between them in percent of the smallest
+        v = [int(x) for x in a]
+        if min(v) <= 0:
+            sys.exit("a price is zero")
+        print(f"{(max(v) - min(v)) * 100 / min(v):.3f}")
     else:
         sys.exit("unknown command")
 

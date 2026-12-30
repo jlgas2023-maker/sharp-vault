@@ -18,8 +18,9 @@ use {
     },
     mock_swap::Op,
     sharp_vault::{
-        decayed_rate, floor_of, pool_rate, CP_AMM_ID, MIN_LEG_LAMPORTS, MIN_POOL_LAMPORTS, POOL_COOLDOWN_SLOTS,
-        RATE_SCALE, REF_MIN_LAMPORTS, WSOL_MINT,
+        decayed_rate, floor_of, pool_rate, CP_AMM_ID, DECAY_BPS_PER_HOUR, MAX_DECAY_BPS, MAX_RAISE_BPS,
+        MAX_TOTAL_DECAY_BPS, MIN_LEG_LAMPORTS, MIN_POOL_LAMPORTS, POOL_COOLDOWN_SLOTS, RATE_SCALE, REF_MIN_LAMPORTS,
+        SLOW_DECAY_BPS_PER_DAY, TOLERANCE_BPS, WSOL_MINT,
     },
     solana_keypair::Keypair,
     solana_message::{Message, VersionedMessage},
@@ -40,6 +41,17 @@ const RATES: [u128; 5] = [RATE_SCALE / 20, RATE_SCALE / 7, RATE_SCALE / 3, RATE_
 const DEPTH: u64 = 1_000 * SOL;
 const SUPPLY: u64 = 1_000_000_000 * 1_000_000;
 const SOL: u64 = 1_000_000_000;
+
+/// Loosening of a stock leg's reference `hours` after its last reset, in basis points,
+/// from the program's own constants (so the tests follow whatever cap is built).
+fn lost_bps_after(hours: i64) -> u128 {
+    let h = hours as u128;
+    let fast_hours = MAX_DECAY_BPS / DECAY_BPS_PER_HOUR;
+    let lost = if h <= fast_hours { DECAY_BPS_PER_HOUR * h } else { MAX_DECAY_BPS + SLOW_DECAY_BPS_PER_DAY * (h - fast_hours) / 24 };
+    lost.min(MAX_TOTAL_DECAY_BPS)
+}
+/// The lowest a stock floor can ever be, in basis points of the reference.
+const WORST_FLOOR_BPS: u128 = (10_000 - MAX_TOTAL_DECAY_BPS) * (10_000 - TOLERANCE_BPS) / 10_000;
 
 const BAD_ACCOUNTS: u32 = 6000;
 const BAD_MINT: u32 = 6001;
@@ -354,6 +366,8 @@ impl Env {
         }
         .to_account_metas(None);
         metas.extend(vaults.iter().map(|v| AccountMeta::new(*v, false)));
+        // The vault's own SHARP account goes with every crank.
+        metas.push(AccountMeta::new_readonly(ata(&self.vault, &self.sharp.pubkey(), &TOK), false));
         // The swap instruction's accounts: authority, pool, token program, then the ops'.
         metas.push(AccountMeta::new_readonly(self.vault, false));
         metas.push(AccountMeta::new_readonly(self.pool, false));
@@ -579,10 +593,8 @@ fn the_floor_loosens_fast_to_ten_percent_then_slowly_and_a_sized_crank_winds_it_
     let v = e.state();
     assert_eq!(v.ref_rate[0], RATES[0], "the stored reference never moves down");
     assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 100 * 92, "a price under the loosened reference leaves it alone");
-    // A small crank at a better price changes nothing either.
-    e.crank(0, REF_MIN_LAMPORTS - 1, 9_500).expect("small crank");
-    let v = e.state();
-    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 100 * 92);
+    // There is no crank too small to wind the loosening back: anything under 0.2 SOL is refused.
+    expect_custom(e.crank(0, REF_MIN_LAMPORTS - 1, 9_500), TOO_SMALL);
     // A crank of at least 0.2 SOL above the loosened reference winds the loosening
     // back to the price it paid. The stored reference stays.
     e.crank(0, REF_MIN_LAMPORTS, 9_500).expect("better price, sized");
@@ -598,8 +610,9 @@ fn the_floor_loosens_fast_to_ten_percent_then_slowly_and_a_sized_crank_winds_it_
     assert_eq!((v.ref_rate[0], v.ref_time[0]), (RATES[0], e.now()));
     expect_custom(e.crank(0, SOL, 9_890), BELOW_FLOOR);
 
-    // Left alone: 10% after 20 hours, then 2% a day. Worst price a crank may pay:
-    for (hours, floor_bps) in [(20i64, 8_910u128), (44, 8_712), (20 + 10 * 24, 6_930)] {
+    // Left alone: 10% after 20 hours, then 2% a day up to the cap. Worst price a crank may pay:
+    for hours in [20i64, 44, 20 + 3 * 24, 20 + 10 * 24, 20 + 400 * 24] {
+        let floor_bps = (10_000 - lost_bps_after(hours)) * 99 / 100;
         let mut c = e.svm.get_sysvar::<solana_clock::Clock>();
         c.unix_timestamp = e.state().ref_time[0] + hours * 3600;
         e.svm.set_sysvar(&c);
@@ -608,20 +621,23 @@ fn the_floor_loosens_fast_to_ten_percent_then_slowly_and_a_sized_crank_winds_it_
         expect_custom(e.crank(0, MIN_LEG_LAMPORTS, floor_bps - 5), BELOW_FLOOR);
         e.crank(0, MIN_LEG_LAMPORTS, floor_bps + 1).expect("at the floor");
     }
-    // It never loosens past 90%.
-    e.wait(5 * 365 * 86_400);
+    // It never loosens past the cap, however long it is left.
+    e.wait(50 * 365 * 86_400);
     let v = e.state();
-    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 10);
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()), RATES[0] / 10_000 * (10_000 - MAX_TOTAL_DECAY_BPS));
+    assert_eq!(decayed_rate(v.ref_rate[0], v.ref_time[0], i64::MAX), RATES[0] / 10_000 * (10_000 - MAX_TOTAL_DECAY_BPS));
+    let worst = WORST_FLOOR_BPS;
+    expect_custom(e.crank(0, MIN_LEG_LAMPORTS, worst - 5), BELOW_FLOOR);
+    e.crank(0, MIN_LEG_LAMPORTS, worst + 1).expect("the worst price there can ever be");
 }
 
 #[test]
 fn the_reference_rises_half_a_percent_an_hour_at_most_and_only_by_sized_cranks() {
     let mut e = env();
     e.deposit(50 * SOL);
-    // Twenty small cranks at three times the price: nothing moves (review finding M-2).
-    for _ in 0..20 {
-        e.crank(3, MIN_LEG_LAMPORTS, 30_000).expect("small gift");
-    }
+    // Small cranks at three times the price are refused outright (review finding M-2).
+    expect_custom(e.crank(3, REF_MIN_LAMPORTS / 20, 30_000), TOO_SMALL);
+    expect_custom(e.crank(3, REF_MIN_LAMPORTS - 1, 30_000), TOO_SMALL);
     assert_eq!(e.state().ref_rate[3], RATES[3]);
     e.crank(3, SOL, 10_000).expect("the honest price still passes");
     // No step in the first hour after the vault is set up, even for a sized crank.
@@ -653,7 +669,13 @@ fn the_reference_rises_half_a_percent_an_hour_at_most_and_only_by_sized_cranks()
     e.wait(24 * 3600);
     expect_custom(e.crank(3, SOL, 10_000), BELOW_FLOOR);
     e.wait(16 * 3600);
-    e.crank(3, SOL, 10_000).expect("honest price 40 hours after the pump stopped");
+    // 12.7% up is inside what the loosening can cover while the cap is above about 12.2%.
+    if WORST_FLOOR_BPS * 1128 / 1000 < 10_000 {
+        e.crank(3, SOL, 10_000).expect("honest price 40 hours after the pump stopped");
+    } else {
+        e.wait(10 * 365 * 86_400);
+        expect_custom(e.crank(3, SOL, 10_000), BELOW_FLOOR);
+    }
 }
 
 #[test]
@@ -1040,17 +1062,17 @@ fn the_pool_slots_follow_the_pool_price_at_once_and_have_a_size_cap() {
     // refused at once: no waiting, no stale reference (review finding H-1b).
     e.cooldown();
     let rate2 = e.set_amm(RATE_SCALE * 100, DEPTH);
-    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate, SOL), 0, b.vault_sharp), BELOW_FLOOR);
-    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate2, SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
-    burn_crank(&mut e, &b, SOL, out_at(rate2, SOL) / 1000 * 986, 0, b.vault_sharp).expect("1.4% under the pool price");
+    expect_custom(burn_crank(&mut e, &b, 2 * SOL, out_at(rate, 2 * SOL), 0, b.vault_sharp), BELOW_FLOOR);
+    expect_custom(burn_crank(&mut e, &b, 2 * SOL, out_at(rate2, 2 * SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
+    burn_crank(&mut e, &b, 2 * SOL, out_at(rate2, 2 * SOL) / 1000 * 986, 0, b.vault_sharp).expect("1.4% under the pool price");
     // SHARP triples (a launch pump): the slot cranks straight away at the new price.
     e.cooldown();
     let rate3 = e.set_amm(RATE_SCALE * 100 / 3, DEPTH);
-    burn_crank(&mut e, &b, SOL, out_at(rate3, SOL), 0, b.vault_sharp).expect("no stall after a pump");
+    burn_crank(&mut e, &b, 2 * SOL, out_at(rate3, 2 * SOL), 0, b.vault_sharp).expect("no stall after a pump");
     // However long nobody cranks, the floor does not loosen.
     e.wait(400 * 3600);
     e.cooldown();
-    expect_custom(burn_crank(&mut e, &b, SOL, out_at(rate3, SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
+    expect_custom(burn_crank(&mut e, &b, 2 * SOL, out_at(rate3, 2 * SOL) / 1000 * 984, 0, b.vault_sharp), BELOW_FLOOR);
     // A shallow pool takes small cranks only.
     e.set_amm(RATE_SCALE * 100 / 3, 10 * SOL);
     expect_custom(burn_crank(&mut e, &b, SOL / 10, out_at(rate3, SOL / 10), 0, b.vault_sharp), TOO_BIG);
@@ -1194,6 +1216,7 @@ fn lp_crank(e: &mut Env, l: &LpAccts, amount_in: u64, out: u64, min_out: u64, to
     }
     .to_account_metas(None);
     metas.extend(e.vaults.iter().map(|v| AccountMeta::new(*v, false)));
+    metas.push(AccountMeta::new_readonly(ata(&e.vault, &e.sharp.pubkey(), &TOK), false));
     metas.push(AccountMeta::new(fixed[0], false));
     metas.push(AccountMeta::new(fixed[1], false));
     metas.push(AccountMeta::new_readonly(e.state().pool, false));
@@ -1377,8 +1400,9 @@ fn skim_crank(e: &mut Env, attacker: &Keypair, mine: &Pubkey, leg: usize, amount
 
 /// H-1. An attacker takes every crank of a stock leg at exactly the floor, for 200
 /// hours, while the true price never moves. Before: 3%, 14.6%, 51.5%, 99.99%, and then
-/// a reference of nearly zero for good. Now: 1%, 11.2%, 17.5%, 25.75%, the stored
-/// reference never moves, and one honest crank of 0.2 SOL puts the attacker back to 1%.
+/// a reference of nearly zero for good. Now: 1%, 11.2%, 17.5%, then the cap (20.8% at
+/// a 20% cap) and no further, the stored reference never moves, and one honest crank
+/// puts the attacker back to 1%.
 #[test]
 fn h1_an_attacker_taking_every_crank_at_the_floor_is_bounded() {
     let mut e = env();
@@ -1389,7 +1413,10 @@ fn h1_an_attacker_taking_every_crank_at_the_floor_is_bounded() {
     let market = e.out_at(0, SOL, 10_000);
     let mut prev = 0u64;
     let mut shares = vec![];
-    for (wait_h, want_bps) in [(0i64, 100u64), (24, 1123), (76, 1750), (100, 2575)] {
+    let mut hours = 0i64;
+    for wait_h in [0i64, 24, 76, 100, 5_000] {
+        hours += wait_h;
+        let want_bps = (10_000 - (10_000 - lost_bps_after(hours)) * 99 / 100) as u64;
         e.wait(wait_h * 3600);
         e.deposit(5 * SOL); // leg 0 is owed 1 SOL of it
         let v = e.state();
@@ -1459,7 +1486,7 @@ fn m1_one_frozen_leg_no_longer_blocks_the_other_slots() {
     for leg in 1..LEGS {
         e.crank(leg, SOL / 2, 10_000).expect("other legs still buy");
     }
-    burn_crank(&mut e, &b, SOL, (rate * SOL as u128 / RATE_SCALE) as u64, 0, b.vault_sharp).expect("the burn slot still runs");
+    burn_crank(&mut e, &b, 2 * SOL, (rate * 2 * SOL as u128 / RATE_SCALE) as u64, 0, b.vault_sharp).expect("the burn slot still runs");
     assert!(e.crank(0, SOL / 2, 10_000).is_err(), "the frozen leg cannot receive");
     // A holder can still leave, skipping the frozen leg.
     let h = e.holder(SUPPLY / 10);
@@ -1468,16 +1495,20 @@ fn m1_one_frozen_leg_no_longer_blocks_the_other_slots() {
 }
 
 /// M-2. Twenty small overpaying cranks used to put the floor 2.6 times above the
-/// market and stall the leg for days. Now they move nothing.
+/// market and stall the leg for days. Now a small crank is refused, and sized ones
+/// inside the first hour move nothing.
 #[test]
 fn m2_small_cranks_cannot_pump_a_reference() {
     let mut e = env();
     let attacker = Keypair::new();
     e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
     e.deposit(50 * SOL);
+    let small = REF_MIN_LAMPORTS / 20;
+    let out = e.out_at(0, small, 10_500);
+    expect_custom(skim_crank(&mut e, &attacker, &Pubkey::default(), 0, small, out, 0), TOO_SMALL);
     for _ in 0..20 {
         let out = e.out_at(0, MIN_LEG_LAMPORTS, 10_500);
-        skim_crank(&mut e, &attacker, &Pubkey::default(), 0, MIN_LEG_LAMPORTS, out, 0).expect("small overpaying crank");
+        skim_crank(&mut e, &attacker, &Pubkey::default(), 0, MIN_LEG_LAMPORTS, out, 0).expect("overpaying crank");
     }
     assert_eq!(e.state().ref_rate[0], RATES[0]);
     e.crank(0, SOL, 10_000).expect("the honest market price still passes");
@@ -1535,4 +1566,402 @@ fn redeem_leaves_out_a_leg_with_no_vault_account_and_pays_nothing_extra() {
     }
     assert_eq!(balance(&e.svm, &h.2[2]), 0);
     assert_eq!(lamports(&e.svm, &h.0.pubkey()) - sol_before, pending / 4);
+}
+
+// ------------------------------------------------- second review, re-run
+// The second reviewer's proofs of concept against commit 474cd37, turned round: each
+// one now shows the attack refused, or its bounded remainder, and the new waiting
+// states the fixes bring are pinned down.
+
+/// R2-1. Before: sweeps of 0.1 SOL (too small to wind the loosening back, and leaving
+/// the honest keeper nothing to wind it back with) took the floor to 90% under the true
+/// price. Now a stock crank under 0.2 SOL is refused, so the SOL waits until there is
+/// enough for a crank that anyone can make at the market price. The remainder: if the
+/// attacker wins EVERY race for 50 days, each crank at exactly the floor, the take
+/// stops at the cap. One honest crank puts it back to 1%.
+#[test]
+fn r2_1_small_sweeps_are_refused_and_the_take_stops_at_the_cap() {
+    let mut e = env();
+    let attacker = Keypair::new();
+    e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
+    let mine = create_ata(&mut e.svm, &attacker, &attacker.pubkey(), &e.mints[0], &T22);
+    let (ref0, time0) = (e.state().ref_rate[0], e.state().ref_time[0]);
+    let arrives = SOL / 10; // 0.1 SOL for leg 0 each 12 hours, as in the reviewer's run
+    let cap_take = (10_000 - WORST_FLOOR_BPS) as u64;
+    let (mut vault_got, mut attacker_got, mut market_total, mut waiting, mut cranks) = (0u64, 0u64, 0u64, 0u64, 0u32);
+    for round in 1..=100u32 {
+        e.wait(12 * 3600);
+        e.deposit(5 * arrives);
+        waiting += arrives;
+        let v = e.state();
+        let floor = floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()));
+        if waiting < MIN_LEG_LAMPORTS {
+            // The reviewer's sweep of what is there: refused, whatever price it pays.
+            let to_vault = (floor * waiting as u128).div_ceil(RATE_SCALE) as u64;
+            expect_custom(skim_crank(&mut e, &attacker, &mine, 0, waiting, to_vault, 1), TOO_SMALL);
+            let out = e.out_at(0, waiting, 10_000);
+            expect_custom(skim_crank(&mut e, &attacker, &mine, 0, waiting, out, 0), TOO_SMALL);
+            continue;
+        }
+        // Enough for a crank. Worst case: the attacker gets there first, at the floor.
+        let amount = MIN_LEG_LAMPORTS;
+        let market = e.out_at(0, amount, 10_000);
+        let to_vault = (floor * amount as u128).div_ceil(RATE_SCALE) as u64;
+        expect_custom(skim_crank(&mut e, &attacker, &mine, 0, amount, to_vault - 1, market - to_vault + 1), BELOW_FLOOR);
+        skim_crank(&mut e, &attacker, &mine, 0, amount, to_vault, market - to_vault).expect("crank at the floor");
+        waiting -= amount;
+        cranks += 1;
+        vault_got += to_vault;
+        attacker_got += market - to_vault;
+        market_total += market;
+        let bps = (market - to_vault) as u128 * 10_000 / market as u128;
+        assert!(bps as u64 <= cap_take, "take {bps} bps is over the cap");
+        if [1, 2, 3, 5, 10, 25, 50].contains(&cranks) {
+            println!("R2-1: day {:>4.1}, crank {cranks:>2}: attacker keeps {bps} bps of this crank", round as f64 / 2.0);
+        }
+    }
+    let v = e.state();
+    assert_eq!((v.ref_rate[0], v.ref_time[0]), (ref0, time0));
+    let last = 10_000 - (floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now())) * 10_000 / ref0) as u64;
+    let total_bps = attacker_got as u128 * 10_000 / market_total as u128;
+    println!(
+        "R2-1: cap {MAX_TOTAL_DECAY_BPS} bps. After 50 days the floor is {last} bps under the true price (was 9010 before the fix); \
+         winning all {cranks} cranks the attacker kept {total_bps} bps of leg 0's tokens ({attacker_got} vs vault {vault_got})"
+    );
+    assert_eq!(last, cap_take);
+    assert_eq!(cranks, 50);
+    assert!(total_bps as u64 <= cap_take);
+    assert_eq!(balance(&e.svm, &mine), attacker_got);
+    // The floor stays there, however long: another ten years changes nothing.
+    e.wait(10 * 365 * 86_400);
+    let v = e.state();
+    assert_eq!(10_000 - (floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now())) * 10_000 / ref0) as u64, cap_take);
+    // The honest crank that used to be impossible: as soon as the leg has 0.2 SOL anyone
+    // can crank it at the market price, and that winds the loosening right back.
+    e.deposit(2 * SOL);
+    e.crank(0, MIN_LEG_LAMPORTS, 10_000).expect("honest crank at the market price");
+    let v = e.state();
+    assert_eq!((v.ref_rate[0], v.ref_time[0]), (ref0, e.now()));
+    let to_vault = e.out_at(0, MIN_LEG_LAMPORTS, 9_899);
+    expect_custom(skim_crank(&mut e, &attacker, &mine, 0, MIN_LEG_LAMPORTS, to_vault, 1), BELOW_FLOOR);
+}
+
+/// New waiting state from R2-1: a leg owed less than 0.2 SOL cannot be cranked. Its SOL
+/// stays in the vault, is paid out by redeem like any other SOL, and the leg buys as
+/// soon as small arrivals add up to 0.2 SOL. Nothing is lost to rounding on the way.
+#[test]
+fn a_leg_owed_less_than_the_smallest_crank_waits_and_reaches_it_from_small_arrivals() {
+    let mut e = env();
+    let each = 300_000_007u64; // 0.06 SOL a leg, with lamports left over by the division
+    let mut sent = 0u64;
+    for _ in 0..3 {
+        e.deposit(each);
+        sent += each;
+        expect_custom(e.crank(0, sent / 5, 10_000), TOO_SMALL);
+        expect_custom(e.crank(0, MIN_LEG_LAMPORTS - 1, 10_000), TOO_SMALL);
+        expect_custom(e.crank(0, MIN_LEG_LAMPORTS, 10_000), NOT_OWED);
+    }
+    // A refused crank records nothing, and the SOL is all still there.
+    assert_eq!(e.state().owed, [0; 7]);
+    assert_eq!(e.pending(), sent);
+    // A holder of a tenth of the supply redeems: a tenth of the waiting SOL, to the lamport.
+    let h = e.holder(SUPPLY / 10);
+    let before = lamports(&e.svm, &h.0.pubkey());
+    e.redeem(&h, SUPPLY / 10, 0).expect("redeem while every leg waits");
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - before, sent / 10);
+    let left = e.pending();
+    assert_eq!(left, sent - sent / 10);
+    // One more small arrival takes each leg over 0.2 SOL: every leg can be bought.
+    e.deposit(each);
+    let share = (left + each) / 5;
+    assert!(share >= MIN_LEG_LAMPORTS);
+    for leg in 0..LEGS {
+        e.crank(leg, MIN_LEG_LAMPORTS, 10_000).expect("the leg buys once it has 0.2 SOL");
+    }
+    assert_eq!(e.state().owed[..LEGS], [share - MIN_LEG_LAMPORTS; LEGS]);
+    // What is left under 0.2 SOL waits again; the few lamports the division left over
+    // are split with the next arrival.
+    expect_custom(e.crank(0, share - MIN_LEG_LAMPORTS, 10_000), TOO_SMALL);
+    assert_eq!(e.pending(), left + each - 5 * MIN_LEG_LAMPORTS);
+    assert!(e.pending() - e.state().owed.iter().sum::<u64>() < 5);
+    // Exactly 0.2 SOL owed is enough: one lamport short is not.
+    let mut e = env();
+    e.deposit(5 * MIN_LEG_LAMPORTS - 1);
+    expect_custom(e.crank(2, MIN_LEG_LAMPORTS, 10_000), NOT_OWED);
+    e.deposit(1);
+    e.crank(2, MIN_LEG_LAMPORTS, 10_000).expect("exactly 0.2 SOL");
+    assert_eq!(e.state().owed[2], 0);
+}
+
+/// New waiting state from the cap: when a stock gets dearer in SOL than the cap allows,
+/// its leg stops buying, for as long as the price stays there. The SOL is redeemable
+/// the whole time and the leg buys again when the price is back inside the band.
+#[test]
+fn a_leg_whose_stock_got_dearer_than_the_cap_allows_waits_and_its_sol_stays_redeemable() {
+    let mut e = env();
+    e.deposit(10 * SOL); // 2 SOL for each leg
+    // How much dearer the stock may get: the market rate (tokens per lamport) may fall
+    // to WORST_FLOOR_BPS of the reference and no further.
+    let dearer_pct = 10_000.0 * 100.0 / WORST_FLOOR_BPS as f64 - 100.0;
+    println!("cap {MAX_TOTAL_DECAY_BPS} bps: worst floor {WORST_FLOOR_BPS} bps of the reference; a leg stops once its stock is more than {dearer_pct:.1}% dearer in SOL than at its reference");
+    let outside = WORST_FLOOR_BPS - 5;
+    e.wait(20 * 365 * 86_400);
+    expect_custom(e.crank(0, SOL, outside), BELOW_FLOOR);
+    expect_custom(e.crank(0, MIN_LEG_LAMPORTS, outside), BELOW_FLOOR);
+    assert_eq!(e.state().ref_rate[0], RATES[0], "the stored reference does not move down");
+    // The other legs are not held up.
+    e.crank(1, SOL, 10_000).expect("another leg");
+    // The stalled leg's SOL is paid out by redeem with the rest.
+    let h = e.holder(SUPPLY / 4);
+    let pending = e.pending();
+    let before = lamports(&e.svm, &h.0.pubkey());
+    e.redeem(&h, SUPPLY / 4, 0).expect("redeem");
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - before, pending / 4);
+    assert_eq!(e.state().owed[0], 2 * SOL - 2 * SOL / 4);
+    // Just inside the band it buys, at the worst price there can be.
+    e.crank(0, MIN_LEG_LAMPORTS, WORST_FLOOR_BPS + 1).expect("inside the band");
+    // Price back at the reference: it buys and the loosening is wound back.
+    e.crank(0, SOL, 10_000).expect("price is back");
+    assert_eq!(e.state().ref_time[0], e.now());
+    expect_custom(e.crank(0, MIN_LEG_LAMPORTS, 9_890), BELOW_FLOOR);
+}
+
+/// Remainder that the cap brings: someone who pays over the market on one 0.2 SOL crank
+/// an hour steps a reference up 0.5% a time. Once it is further above the market than
+/// the cap can loosen, the leg waits until the market itself gets there. This measures
+/// what that costs (the overpayment is a gift of tokens to the vault) and shows the SOL
+/// stays redeemable.
+#[test]
+fn pushing_a_reference_past_the_cap_stalls_the_leg_and_costs_this_much() {
+    let mut e = env();
+    let attacker = Keypair::new();
+    e.svm.airdrop(&attacker.pubkey(), SOL).unwrap();
+    let amount = MIN_LEG_LAMPORTS;
+    let market_out = e.out_at(0, amount, 10_000);
+    let (mut steps, mut gift_units) = (0u32, 0u64);
+    loop {
+        let anchor = e.state().ref_rate[0];
+        // Stalled for good once even the fully loosened floor is above the market.
+        if floor_of(anchor / 10_000 * (10_000 - MAX_TOTAL_DECAY_BPS)) > RATES[0] {
+            break;
+        }
+        e.wait(3600);
+        e.deposit(5 * amount);
+        // An honest crank at the market price right now would pass, or will once the
+        // loosening catches up. The pusher gets in first, one step above the reference.
+        let next = anchor / 10_000 * (10_000 + MAX_RAISE_BPS);
+        let out = (next * amount as u128).div_ceil(RATE_SCALE) as u64 + 1;
+        skim_crank(&mut e, &attacker, &Pubkey::default(), 0, amount, out, 0).expect("overpaying crank");
+        assert!(e.state().ref_rate[0] > anchor);
+        steps += 1;
+        gift_units += out - market_out;
+    }
+    let gift_sol = gift_units as f64 / market_out as f64 * amount as f64 / SOL as f64;
+    let up = e.state().ref_rate[0] as f64 / RATES[0] as f64;
+    println!("cap {MAX_TOTAL_DECAY_BPS} bps: {steps} hourly cranks of 0.2 SOL, {gift_sol:.2} SOL of tokens given to the vault, push the reference {:.1}% above the market and stall the leg", (up - 1.0) * 100.0);
+    assert!(steps >= 24, "at least a day of hourly cranks");
+    // Stalled: the market price is refused now and after any wait.
+    e.deposit(5 * SOL);
+    expect_custom(e.crank(0, SOL, 10_000), BELOW_FLOOR);
+    e.wait(20 * 365 * 86_400);
+    expect_custom(e.crank(0, SOL, 10_000), BELOW_FLOOR);
+    // The other legs buy, and the stalled leg's SOL is redeemable.
+    e.crank(1, SOL, 10_000).expect("another leg");
+    let h = e.holder(SUPPLY / 2);
+    let pending = e.pending();
+    let before = lamports(&e.svm, &h.0.pubkey());
+    e.redeem(&h, SUPPLY / 2, 0).expect("redeem");
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - before, pending / 2);
+    // It buys again once the market is inside the band of the pushed reference.
+    let v = e.state();
+    let floor = floor_of(decayed_rate(v.ref_rate[0], v.ref_time[0], e.now()));
+    let out = (floor * amount as u128).div_ceil(RATE_SCALE) as u64;
+    skim_crank(&mut e, &attacker, &Pubkey::default(), 0, amount, out, 0).expect("market back inside the band");
+}
+
+/// R2-2. Before: one 0.001 SOL crank on the burn slot started the 150-slot wait both
+/// pool slots share, so dust could hold both shut. Now a crank on either slot must be
+/// at least half of the largest crank the slot could make, so every wait that starts
+/// has done at least half a window's work.
+#[test]
+fn r2_2_a_dust_crank_cannot_take_the_pool_slots_window() {
+    let mut e = env_lp(3_333, 3_333, 0);
+    let l = lp_setup(&mut e);
+    let vault_sharp = create_ata(&mut e.svm, &e.admin.insecure_clone(), &e.vault, &e.sharp.pubkey(), &TOK);
+    let b = BurnAccts { vault_sharp, pool_sharp: l.pool_sharp };
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
+    e.deposit(30 * SOL);
+    let out = |a: u64| (rate * a as u128 / RATE_SCALE) as u64;
+    let owed = 30 * SOL / 10_000 * 3_333;
+    let cap = DEPTH / 400; // 2.5 SOL
+    for i in 0..4 {
+        if i > 0 {
+            e.cooldown();
+        }
+        // The reviewer's dust crank, and anything else under half of the cap: refused.
+        expect_custom(burn_crank(&mut e, &b, MIN_POOL_LAMPORTS, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp), TOO_SMALL);
+        expect_custom(burn_crank(&mut e, &b, cap / 2 - SOL / 100, out(cap / 2 - SOL / 100), 0, b.vault_sharp), TOO_SMALL);
+        expect_custom(lp_crank(&mut e, &l, MIN_POOL_LAMPORTS, 50 * MIN_POOL_LAMPORTS, 0, l.lp_sharp, [l.lp_sharp, l.lp_wsol]), TOO_SMALL);
+        // So the real crank is not shut out.
+        burn_crank(&mut e, &b, 2 * SOL, out(2 * SOL), 0, b.vault_sharp).expect("the real crank");
+        expect_custom(burn_crank(&mut e, &b, SOL, out(SOL), 0, b.vault_sharp), TOO_SOON);
+    }
+    assert_eq!(e.state().owed[5], owed - 8 * SOL);
+    // Less than the cap left: at least half of what is left.
+    e.cooldown();
+    let left = owed - 8 * SOL;
+    expect_custom(burn_crank(&mut e, &b, left / 2 - 1, out(left / 2 - 1), 0, b.vault_sharp), TOO_SMALL);
+    burn_crank(&mut e, &b, left / 2 + 1, out(left / 2 + 1), 0, b.vault_sharp).expect("half of what is left");
+    // The liquidity slot may spend half of what it is owed (the rest is the pairing):
+    // its smallest crank is half of that, or half of the cap if that is less.
+    e.cooldown();
+    assert_eq!(e.state().owed[6], owed);
+    let ok = [l.lp_sharp, l.lp_wsol];
+    expect_custom(lp_crank(&mut e, &l, cap / 2 - SOL / 100, 50 * (cap / 2 - SOL / 100), 0, l.lp_sharp, ok), TOO_SMALL);
+    lp_crank(&mut e, &l, cap / 2 + SOL / 100, 50 * (cap / 2 + SOL / 100), 0, l.lp_sharp, ok).expect("half of the cap");
+    e.cooldown();
+    lp_crank(&mut e, &l, cap - SOL / 100, 50 * (cap - SOL / 100), 0, l.lp_sharp, ok).expect("the cap");
+    // Run the liquidity slot down: the largest crank allowed always passes, to the end.
+    let mut rounds = 0;
+    loop {
+        let may = e.state().owed[6] / 2;
+        if may < MIN_POOL_LAMPORTS {
+            break;
+        }
+        e.cooldown();
+        let amount = may.min(cap - SOL / 100);
+        lp_crank(&mut e, &l, amount, 50 * amount, 0, l.lp_sharp, ok).expect("largest crank allowed");
+        rounds += 1;
+        assert!(rounds < 40);
+    }
+    assert!(e.state().owed[6] < 2 * MIN_POOL_LAMPORTS + 2, "nothing meaningful is stranded: {}", e.state().owed[6]);
+}
+
+/// The half rule at the edges: a slot owed very little, and a very shallow pool. In
+/// each case some amount is always allowed, so the rule cannot stall a slot by itself.
+#[test]
+fn the_pool_slot_minimum_can_always_be_met() {
+    // Owed 0.002 SOL: half is 0.001 SOL, the smallest crank there is.
+    let mut e = env_burn(2_000);
+    let b = burn_setup(&mut e);
+    let rate = e.set_amm(RATE_SCALE * 50, DEPTH);
+    let out = |a: u64| (rate * a as u128 / RATE_SCALE) as u64;
+    e.deposit(10 * MIN_POOL_LAMPORTS);
+    expect_custom(burn_crank(&mut e, &b, MIN_POOL_LAMPORTS - 1, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp), TOO_SMALL);
+    burn_crank(&mut e, &b, MIN_POOL_LAMPORTS, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp).expect("half of 0.002 SOL");
+    e.cooldown();
+    burn_crank(&mut e, &b, MIN_POOL_LAMPORTS, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp).expect("the rest");
+    assert_eq!(e.state().owed[5], 0);
+    // Owed an odd number of lamports: half rounds in the caller's favour by at most one.
+    e.deposit(5 * (2 * MIN_POOL_LAMPORTS + 1));
+    e.cooldown();
+    expect_custom(burn_crank(&mut e, &b, MIN_POOL_LAMPORTS, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp), TOO_SMALL);
+    burn_crank(&mut e, &b, MIN_POOL_LAMPORTS + 1, out(MIN_POOL_LAMPORTS + 1), 0, b.vault_sharp).expect("half, rounded up");
+    // A shallow pool (1 SOL deep, cap 0.0025 SOL) with plenty owed: half the cap.
+    let mut e = env_burn(2_000);
+    let b = burn_setup(&mut e);
+    let rate = e.set_amm(RATE_SCALE * 50, SOL);
+    let out = |a: u64| (rate * a as u128 / RATE_SCALE) as u64;
+    e.deposit(100 * SOL);
+    let cap = SOL / 400;
+    expect_custom(burn_crank(&mut e, &b, cap + cap / 100, out(cap + cap / 100), 0, b.vault_sharp), TOO_BIG);
+    expect_custom(burn_crank(&mut e, &b, cap / 2 - cap / 100, out(cap / 2 - cap / 100), 0, b.vault_sharp), TOO_SMALL);
+    burn_crank(&mut e, &b, cap / 2 + cap / 100, out(cap / 2 + cap / 100), 0, b.vault_sharp).expect("half the cap");
+    e.cooldown();
+    burn_crank(&mut e, &b, cap - cap / 100, out(cap - cap / 100), 0, b.vault_sharp).expect("the cap");
+    // A pool so shallow that its cap is under the smallest crank: the slot waits for
+    // the pool to deepen (as before this change), and the SOL stays redeemable.
+    e.cooldown();
+    e.set_amm(RATE_SCALE * 50, SOL / 4);
+    expect_custom(burn_crank(&mut e, &b, MIN_POOL_LAMPORTS, out(MIN_POOL_LAMPORTS), 0, b.vault_sharp), TOO_BIG);
+    let h = e.holder(SUPPLY / 10);
+    let (pending, left) = (e.pending(), supply(&e.svm, &e.sharp.pubkey()));
+    let before = lamports(&e.svm, &h.0.pubkey());
+    e.redeem(&h, SUPPLY / 10, 0).expect("redeem");
+    assert_eq!(lamports(&e.svm, &h.0.pubkey()) - before, (pending as u128 * (SUPPLY / 10) as u128 / left as u128) as u64);
+}
+
+/// R2-5. The vault's own SHARP account is now checked on every crank, not only on the
+/// buy and burn: a swap on a stock leg cannot leave a delegate or a close authority on
+/// it, hand it to another owner, or take SHARP out of it.
+#[test]
+fn r2_5_the_vaults_sharp_account_is_checked_on_every_crank() {
+    for case in 0..5 {
+        let mut e = env_lp(2_000, 2_000, 0);
+        let l = lp_setup(&mut e);
+        let vault_sharp = create_ata(&mut e.svm, &e.admin.insecure_clone(), &e.vault, &e.sharp.pubkey(), &TOK);
+        let b = BurnAccts { vault_sharp, pool_sharp: l.pool_sharp };
+        e.set_amm(RATE_SCALE * 50, DEPTH);
+        e.deposit(30 * SOL);
+        // Someone left SHARP in the vault's account.
+        let from = ata(&e.admin.pubkey(), &e.sharp.pubkey(), &TOK);
+        let ix = spl_token_interface::instruction::transfer(&TOK, &from, &b.vault_sharp, &e.admin.pubkey(), &[], 777).unwrap();
+        let admin = e.admin.insecure_clone();
+        send(&mut e.svm, &[ix], &[&admin]).expect("donate");
+        let out = e.out_at(3, SOL, 10_000);
+        let (mut ops, mut accts) = e.swap_ops(3, SOL, out);
+        match case {
+            0 => {
+                ops.push(Op::Approve(u64::MAX));
+                accts.push(AccountMeta::new(b.vault_sharp, false));
+                accts.push(AccountMeta::new_readonly(e.pool, false));
+            }
+            1 => {
+                ops.push(Op::SetClose);
+                accts.push(AccountMeta::new(b.vault_sharp, false));
+            }
+            2 => {
+                ops.push(Op::SetOwner);
+                accts.push(AccountMeta::new(b.vault_sharp, false));
+            }
+            3 => {
+                ops.push(Op::Take(5));
+                accts.push(AccountMeta::new_readonly(e.sharp.pubkey(), false));
+                accts.push(AccountMeta::new(b.vault_sharp, false));
+                accts.push(AccountMeta::new(b.pool_sharp, false));
+            }
+            _ => {}
+        }
+        if case < 4 {
+            expect_custom(e.crank_ops(3, SOL, out, ops, accts), VAULT_TAMPERED);
+            // The same on the liquidity slot.
+            if case == 0 {
+                e.set_amm(RATE_SCALE * 50, DEPTH);
+            }
+        } else {
+            // Untouched, the crank passes and the SHARP is still there for the next burn.
+            e.crank_ops(3, SOL, out, ops, accts).expect("honest crank");
+            assert_eq!(balance(&e.svm, &b.vault_sharp), 777);
+            lp_crank(&mut e, &l, 2 * SOL, 100 * SOL, 0, l.lp_sharp, [l.lp_sharp, l.lp_wsol]).expect("lp crank");
+            assert_eq!(balance(&e.svm, &b.vault_sharp), 777);
+        }
+    }
+    // Some other account in its place is refused before anything runs.
+    let mut e = env();
+    e.deposit(10 * SOL);
+    let out = e.out_at(0, SOL, 10_000);
+    let (ops, accts) = e.swap_ops(0, SOL, out);
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    let mut ix = e.crank_ix(&stranger.pubkey(), 0, SOL, out, ops, accts);
+    let n = sharp_vault::accounts::Crank {
+        cranker: stranger.pubkey(),
+        vault: e.vault,
+        wsol_vault: e.wsol_vault,
+        token_program: TOK,
+        swap_program: mock_swap::id(),
+        system_program: Pubkey::default(),
+    }
+    .to_account_metas(None)
+    .len();
+    assert_eq!(ix.accounts[n + LEGS].pubkey, ata(&e.vault, &e.sharp.pubkey(), &TOK));
+    ix.accounts[n + LEGS].pubkey = ata(&e.admin.pubkey(), &e.sharp.pubkey(), &TOK);
+    expect_custom(send(&mut e.svm, &[ix.clone()], &[&stranger]), BAD_VAULT);
+    // Left out altogether: the first swap account lands in its place and is refused too.
+    ix.accounts.remove(n + LEGS);
+    expect_custom(send(&mut e.svm, &[ix], &[&stranger]), BAD_VAULT);
+    // A vault whose SHARP account was never created still cranks its stock legs (the
+    // account is only needed by the buy and burn).
+    assert!(e.svm.get_account(&ata(&e.vault, &e.sharp.pubkey(), &TOK)).is_none());
+    e.crank(0, SOL, 10_000).expect("stock crank with no SHARP account yet");
 }

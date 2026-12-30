@@ -19,7 +19,7 @@ The launch settings are 3333 / 3333 / 3334 (a third each; each stock token gets 
 - Not issued, endorsed or backed by the issuers of the five stock tokens.
 - The vault starts empty and grows only from pool trading fees that someone collects
   and sends in. If nobody trades or nobody collects, it does not grow.
-- No promise about price, value or returns.
+- No promise about price or value.
 
 ## The five tokens the vault buys
 
@@ -47,7 +47,11 @@ Redeeming pays these tokens in kind to the redeeming wallet.
 - `crank(slot, amount_in, min_out, swap_data)`: anyone. One swap per call through
   Jupiter v6 only. Each slot is owed its share of incoming SOL on chain. Output must
   land in the program's own token account for that slot and clear an on-chain price
-  floor (next section). Only the vault address signs the swap: the caller's signature
+  floor (next section). Smallest swap: 0.2 SOL for a stock slot; for slots 5 and 6,
+  half of what the slot may spend or half of the pool's size cap, whichever is less.
+  A slot that is owed less than its smallest swap waits for more fees. The vault's
+  own token accounts (the stock tokens, wrapped SOL and SHARP) are checked on every
+  call: still owned by the vault, no delegate, no close authority, no balance lost. Only the vault address signs the swap: the caller's signature
   is not passed on to Jupiter. Slots 0 to 4 are the stock tokens. Slot 5 buys SHARP
   and burns it in the same instruction. Slot 6 is the liquidity slot: the SHARP it buys
   lands in an account owned by a second program address (the "lp" address) and the
@@ -56,8 +60,10 @@ Redeeming pays these tokens in kind to the redeeming wallet.
   own Meteora DAMM v2 position in the SHARP/SOL pool and permanently locks it in the
   same instruction. It refuses any other pool or position and refuses if anything in
   the position would be left unlocked. One call adds at most 0.5% of the pool's
-  liquidity, and calls are at least 150 slots apart. Whatever does not fit the pool's
-  ratio stays for the next call.
+  liquidity, and calls are at least 150 slots apart. One call must add at least half
+  of that cap, or use at least half of what one of the two waiting accounts holds
+  (checked on chain after the add), so a dust add cannot start the wait. Whatever
+  does not fit the pool's ratio stays for the next call.
 - `claim_lp_fees`: anyone. Moves the SOL fees of a position held by the lp address
   into the vault, where they are split like any other SOL that arrives. Two positions
   are held by the lp address: the launch position (its NFT is handed over in the same
@@ -90,6 +96,8 @@ instruction, before the swap:
   inside that);
 - one swap is at most 0.25% of the SOL in the pool, and the two slots share a pause of
   150 slots (about a minute) between swaps;
+- one swap is at least half of what the slot may spend, or half of that size cap if
+  the cap is smaller, so a dust swap cannot use up the pause for both slots;
 - there is no stored reference and nothing loosens with time. The floor follows the
   pool at once, up or down.
 
@@ -106,19 +114,39 @@ around the clock, so each keeps a reference rate:
 
 - set once at `initialize` from a live quote; never set again and never moved down;
 - a swap must pay at least the reference less 1%;
-- the allowance widens by 0.5% per hour without a swap of 0.2 SOL or more at a better
-  rate, up to 10% after 20 hours; after that by 2% per day, never beyond 90%. A swap
-  of 0.2 SOL or more above the widened floor winds the allowance back;
-- the reference rises only on swaps of 0.2 SOL or more, by at most 0.5% per step and
-  one step per hour per token. Small swaps never move it.
+- a stock swap is at least 0.2 SOL. Every stock swap is therefore big enough to
+  count for the two rules below, and nobody can sweep a slot in small pieces without
+  resetting its floor. A slot owed less than 0.2 SOL waits until fees bring it there;
+- the allowance widens by 0.5% per hour without a swap at a better rate, up to 10%
+  after 20 hours; after that by 2% per day, and it stops at 20% (`MAX_TOTAL_DECAY_BPS`,
+  reached 5 days after those first 20 hours). It never widens past that. A swap above
+  the widened floor winds the allowance back;
+- the reference rises by at most 0.5% per step and one step per hour per token, on a
+  swap that pays above it.
 
 What this leaves open, measured in the tests with the true price unchanged and a
-caller who takes every swap exactly at the floor: 1% at hour 0, 11.2% after 24 hours,
-17.5% after 100 hours, 25.8% after 200 hours of no better swap. One honest swap of 0.2
-SOL at the market rate brings it back to 1%. The slow 2% per day part exists because
-the program is immutable: with a hard stop at 10%, a lasting fall of SOL against a
-stock would stop that slot for good. The trade is that a slot nobody tends for days
-can be swapped at a poor rate. Whoever runs `crank.sh` regularly keeps it tight.
+caller who wins every swap exactly at the floor: 1% at hour 0, 11.2% after 24 hours,
+17.5% after 100 hours, 20.8% from hour 140 on and never more (20% plus the 1%
+tolerance, compounded). Over 50 days of taking every swap at the floor, that caller
+kept 20.2% of what the slot should have bought. Before this cap the same test reached
+90%. One honest swap at the market rate brings it back to 1%. Whoever runs
+`collect_fees.sh` and `crank.sh` regularly keeps it tight.
+
+What the cap costs. The program is immutable and the reference never moves down, so:
+
+- if a stock gets more than about 26% dearer in SOL than its reference (1 / (0.80 x
+  0.99) = 1.263) and stays there, that slot stops buying. Its SOL stays in the vault
+  and stays part of what a redeem pays. It starts again by itself if the price comes
+  back inside the allowance. Nothing else can restart it. The other slots carry on;
+- someone can push a reference up on purpose by overpaying: one 0.2 SOL swap an hour,
+  each lifting the reference 0.5%. Measured in the tests: 47 hourly swaps, with about
+  1.22 SOL of tokens given to the vault along the way, put one reference 26.4% above
+  the market and stopped that slot (about 6 SOL for all five). The vault keeps what
+  was overpaid. On chain this looks the same as a real rise followed by a fall, so the
+  program cannot tell them apart;
+- a starting reference set too high at step 3 has the same effect, which is why step 3
+  checks each one three ways (see Launch order).
+
 When the market sits below a reference, that slot waits; nothing is lost while it
 waits.
 
@@ -134,10 +162,11 @@ in it can never be fixed. `launch/go.sh` runs step 7 as its last step, behind a 
 
     ./test.sh          # needs Anchor 1.2.2, Rust 1.89.0, Solana CLI with build-sbf
 
-60 tests: 44 on the vault program in LiteSVM with a stand-in swap program, and 16 on
+70 tests: 51 on the vault program in LiteSVM with a stand-in swap program, and 19 on
 the launch tool against the real Metaplex and Meteora DAMM v2 program binaries (pool
 creation with lock and hand-over in one transaction, the opening fee, the vault's own
-position, pool-priced swaps, later adds, fee claims). Jupiter itself is not part of
+position, pool-priced swaps, later adds, fee claims, a claim and swaps in one
+transaction). Jupiter itself is not part of
 the test suite.
 
 ## Verified build
@@ -172,6 +201,12 @@ transaction, then 4b the vault's own position straight after), 5 a read-only che
 the lock, 6 read-only report, 7 make immutable. The program goes first so that steps
 1, 3 and 4 follow each other without a wait.
 
+Step 3 fixes each stock's starting reference for good, so it reads three prices per
+stock before it opens anything: a Jupiter quote for 0.2 SOL (the one used), a second
+Jupiter quote for 0.1 SOL, and a price that does not come from Jupiter (DexScreener,
+or GeckoTerminal if that fails). It prints all three and stops if they are more than
+1% apart (`REF_MAX_SPREAD_PCT`) or if there is no independent price.
+
 `SEED_SOL="auto"` in `launch/amounts.env` seeds the pool with what the launch wallet
 holds at step 4, less `KEEP_BACK_SOL` and 0.05 SOL for that step, and refuses under
 0.5 SOL.
@@ -202,16 +237,50 @@ Do not pause between steps 1, 3 and 4.
 
 ### After launch
 
-- `collect_fees.sh`: claims both positions' fees into the vault and runs the swaps in
-  the same run. Permissionless; sent from a throwaway key (`launch/cranker.json`,
-  made on first use, holds only a little SOL for transaction fees), not from the
-  launch wallet. The launch wallet is not needed for anything after step 7.
+- `collect_fees.sh`: claims both positions' fees into the vault and swaps in the same
+  transaction, so nobody can step in between the fees arriving and the swap. It runs
+  the claim on the node without sending it to learn what the vault will hold, works
+  out the swaps for that, and builds one transaction with the vault's lookup table.
+  If that is over the network's limits (1232 bytes, 64 accounts) or would fail, it
+  drops the last swap and tries again, down to the claim alone. Measured in the
+  tests with the stand-in swap program: the claim for both positions plus five stock
+  swaps fit (1141 bytes, 42 accounts). With real Jupiter routes, read (not sent) on
+  2026-12-29, each stock route named 21 to 23 further accounts, so expect the claim
+  plus one stock swap, sometimes two. The stock whose floor has been loosening
+  longest goes first. `crank.sh` then does the rest, one swap per transaction; those
+  later swaps are not tied to the claim. Permissionless; sent from a throwaway key
+  (`launch/cranker.json`, made on first use, holds only a little SOL for transaction
+  fees), not from the launch wallet. The launch wallet is not needed for anything
+  after step 7.
 - `crank.sh`: the swaps and liquidity adds. It asks for at least the higher of
-  Jupiter's quoted minimum and the program's floor, keeps burn and liquidity swaps
-  within the size cap, and shrinks a stock swap until its price impact is under
-  `MAX_IMPACT_PCT`. The tool refuses a route that names the signing wallet or any
-  signer other than the vault, and only creates token accounts for the vault's own
-  mints.
+  Jupiter's quoted minimum and the program's floor, sizes burn and liquidity swaps at
+  what the slot may spend or the size cap, and halves a stock swap until its price
+  impact is under `MAX_IMPACT_PCT`, but never below 0.2 SOL. At exactly 0.2 SOL the
+  limit is `MAX_IMPACT_AT_MIN_PCT`; over that the stock waits. The tool refuses a
+  route that names the signing wallet or any signer other than the vault, and only
+  creates token accounts for the vault's own mints.
+- How much has to come in before a stock swap can happen: with the split in thirds
+  each stock gets about 6.67% of fees, so a stock reaches 0.2 SOL after about 3 SOL
+  of fees in total. Until then its SOL waits in the vault and is part of what a
+  redeem pays.
+
+## Residual risks
+
+- A caller who wins every stock swap at the floor can take up to 20.8% of that swap
+  when nobody has swapped at a better rate for 6 days, and 1% right after an honest
+  swap (figures under Price floor).
+- A stock slot stops if the stock stays more than about 26% dearer in SOL than its
+  reference, or if someone pays to push the reference that far (about 1.22 SOL per
+  slot, measured). Its SOL stays redeemable. Only the market can restart it.
+- Only the first one or two swaps ride in the claim's transaction. The rest follow in
+  their own transactions and can be taken first by someone else, within the floor.
+- `lp_add`: when one of the two waiting accounts holds only rounding dust, an add of
+  that dust is the largest add there is, so it passes and starts one 150-slot wait.
+  It delays a real add by about a minute and cannot be repeated on the same dust.
+- The starting references rest on two Jupiter quotes and one DexScreener (or
+  GeckoTerminal) price at the moment step 3 runs. All three read on-chain pools.
+- Jupiter is not in the test suite. The scripts have not been run against a live
+  cluster. A bug in the program can never be fixed after step 7.
 
 ## Third parties and what they can do
 

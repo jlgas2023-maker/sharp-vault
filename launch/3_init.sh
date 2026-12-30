@@ -28,19 +28,37 @@ lp_accounts() {
 if [ "$(chain acct "$VAULT")" != MISSING ]; then
   echo "vault $VAULT is already open"; [ -n "${PROGRAMS:-}" ] || save PROGRAMS "$PROGS"; PROGRAMS="$PROGS"; vault_info; lp_accounts; exit 0
 fi
-# Starting reference rates (token units per lamport) for the five stocks, from live
-# Jupiter quotes. The program refuses a stock swap that pays more than 1% under its
-# reference; the allowance widens with time (see README, "Price floor"). The reference
-# never moves down, so a quote that is too high only makes that stock wait.
+# Starting reference rates (token units per lamport) for the five stocks. The program
+# refuses a stock swap that pays more than 1% under its reference; the allowance widens
+# with time up to 20% and stops there (see README, "Price floor"). The reference never
+# moves down, and it cannot be set again. One too high makes that stock wait until its
+# price comes back inside the allowance, so each one is checked three ways before it
+# is used: a Jupiter quote at QUOTE_LAMPORTS, a second Jupiter quote at
+# QUOTE_LAMPORTS_B, and a price that does not come from Jupiter. All three are printed.
+# If they are more than REF_MAX_SPREAD_PCT (1%) apart, nothing is opened.
+need QUOTE_LAMPORTS_B "Set it in launch/amounts.env (a second quote size, e.g. 100000000)."
+[ "$QUOTE_LAMPORTS_B" != "$QUOTE_LAMPORTS" ] || die "QUOTE_LAMPORTS_B must differ from QUOTE_LAMPORTS"
 RATES=""
 for i in 0 1 2 3 4; do
   read -r OUT MIN IMPACT ROUTE <<< "$(chain quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS" "$TMP/q.json")"
-  R=$(tool rate "$QUOTE_LAMPORTS" "$OUT")
-  echo "${NAMES[$i]}: $OUT units per $QUOTE_LAMPORTS lamports via $ROUTE (impact $IMPACT), rate $R"
+  read -r OUT_B MIN_B IMPACT_B ROUTE_B <<< "$(chain quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS_B" "$TMP/qb.json")"
+  read -r OUT_C SOURCE TOKEN_USD SOL_USD <<< "$(chain ref-out "${MINTS[$i]}" "$QUOTE_LAMPORTS")" \
+    || die "${NAMES[$i]}: no independent price to check the quote against. Nothing was opened; try again later."
+  [ -n "${OUT_C:-}" ] || die "${NAMES[$i]}: no independent price to check the quote against. Nothing was opened; try again later."
+  R=$(tool rate "$QUOTE_LAMPORTS" "$OUT"); R_B=$(tool rate "$QUOTE_LAMPORTS_B" "$OUT_B"); R_C=$(tool rate "$QUOTE_LAMPORTS" "$OUT_C")
+  SPREAD=$(chain spread "$R" "$R_B" "$R_C")
+  echo "${NAMES[$i]}:"
+  echo "  Jupiter, $QUOTE_LAMPORTS lamports:   $OUT units via $ROUTE (impact $IMPACT), rate $R   <- used as the reference"
+  echo "  Jupiter, $QUOTE_LAMPORTS_B lamports:   $OUT_B units via $ROUTE_B (impact $IMPACT_B), rate $R_B"
+  echo "  $SOURCE (token \$$TOKEN_USD, SOL \$$SOL_USD): $OUT_C units per $QUOTE_LAMPORTS lamports, rate $R_C"
+  echo "  furthest apart: $SPREAD%"
+  python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)" "$SPREAD" "${REF_MAX_SPREAD_PCT:-1}" \
+    || die "${NAMES[$i]}: the three prices are $SPREAD% apart, more than ${REF_MAX_SPREAD_PCT:-1}%. Nothing was opened. Look at why before trying again."
   RATES="$RATES${RATES:+,}$R"
 done
-echo "Check these five against the prices you see elsewhere before you go on: they are the"
-echo "program's starting references and cannot be set again."
+echo "All five are within ${REF_MAX_SPREAD_PCT:-1}% across the three sources. Check them against the prices you"
+echo "see elsewhere too before you go on: they are the program's starting references and"
+echo "cannot be set again."
 echo "vault:           $VAULT"
 echo "BURN_BPS:        $BURN_BPS  (of each fee deposit, buys SHARP and burns it)"
 echo "LP_BPS:          $LP_BPS  (of each fee deposit, added to the SHARP/SOL pool and locked there)"

@@ -355,6 +355,74 @@ fn main() {
             let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&cranker]).unwrap_or_else(|e| die(format!("signing failed: {e}")));
             out(&tx);
         }
+        // collect-crank <cranker.json> <blockhash> <sharp> <leg_mints> <programs> <nft_mint|-> <lp_nft_mint|-> <tables.json> [<slot>:<amount>:<min_out>:<jupiter.json> ...]
+        // ONE transaction: claim the pool fees into the vault, then the listed cranks,
+        // in that order. All of it lands or none of it does. Exit code 3 (nothing
+        // printed) when it is over the network's size or account limit, so the script
+        // can try again with one crank fewer.
+        "collect-crank" => {
+            if a.len() < 9 {
+                die("collect-crank needs 8 arguments and then the cranks");
+            }
+            let cranker = keypair(&a[1]);
+            let read = |p: &str| -> serde_json::Value {
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|_| die(format!("cannot read {p}")))).unwrap_or_else(|_| die(format!("{p} is not json")))
+            };
+            let (sharp, mints, programs) = (key(&a[3]), five(&a[4]), five(&a[5]));
+            let tables = read(&a[8]);
+            let mut lookups = vec![];
+            for (k, v) in tables.as_object().unwrap_or_else(|| die("tables.json must be an object")) {
+                lookups.push(AddressLookupTableAccount { key: key(k), addresses: parse_alt(&b64(v.as_str().unwrap_or(""))) });
+            }
+            let mut allowed = vec![WSOL, sharp, USDC, USDT];
+            allowed.extend_from_slice(&mints);
+            let (mut setup, mut body) = (vec![], vec![]);
+            if a[6] != "-" {
+                body.push(claim_launch_fees_ix(&cranker.pubkey(), &sharp, &key(&a[6])));
+            }
+            if a[7] != "-" {
+                body.push(claim_lp_fees_ix(&cranker.pubkey(), &sharp, &key(&a[7])));
+            }
+            if body.is_empty() {
+                die("no position to claim from");
+            }
+            for spec in &a[9..] {
+                let f: Vec<&str> = spec.splitn(4, ':').collect();
+                if f.len() != 4 {
+                    die(format!("bad crank: {spec}"));
+                }
+                let jup = read(f[3]);
+                let (program, metas, data, wanted) = parse_jupiter_swap(&jup).unwrap_or_else(|e| die(e));
+                if program != sharp_vault::SWAP_PROGRAM_ID {
+                    die("the swap instruction is not for the Jupiter program the vault accepts");
+                }
+                for w in &wanted {
+                    if !lookups.iter().any(|l| l.key == *w) {
+                        die(format!("lookup table {w} missing from tables.json"));
+                    }
+                }
+                for ix in parse_jupiter_setup(&jup, &cranker.pubkey(), &vault_pda(&sharp), &allowed) {
+                    if !setup.contains(&ix) {
+                        setup.push(ix);
+                    }
+                }
+                body.push(crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, num(f[0]), num(f[1]), num(f[2]), &program, &metas, data).unwrap_or_else(|e| die(e)));
+            }
+            setup.append(&mut body);
+            let units = if a.len() > 9 { num(&env::var("CRANK_COMPUTE_UNITS").unwrap_or("1400000".into())) } else { 400_000 };
+            let ixs = with_budget(units, fee, setup);
+            match compile_v0(&cranker.pubkey(), &ixs, &lookups, blockhash(&a[2]), 1) {
+                Ok((msg, bytes, locks)) => {
+                    eprintln!("claim + {} crank(s) in one transaction: {bytes} bytes (limit 1232), {locks} accounts (limit 64)", a.len() - 9);
+                    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&cranker]).unwrap_or_else(|e| die(format!("signing failed: {e}")));
+                    out(&tx);
+                }
+                Err(e) => {
+                    eprintln!("claim + {} crank(s) do not fit in one transaction: {e}", a.len() - 9);
+                    exit(3);
+                }
+            }
+        }
         // ata <wallet> <mint> <token program>
         "ata" => {
             need(3);
@@ -370,6 +438,6 @@ fn main() {
             need(2);
             println!("{}", rate_from_quote(num(&a[1]), num(&a[2])));
         }
-        _ => die("commands: addresses token check-token init lp-accounts lp-position owner-of lp-liquidity lp-add lp-claim pool-info position-pool min-out vault pool fee-schedule position lock collect redeem crank ata metadata rate"),
+        _ => die("commands: addresses token check-token init lp-accounts lp-position owner-of lp-liquidity lp-add lp-claim collect-crank pool-info position-pool min-out vault pool fee-schedule position lock collect redeem crank ata metadata rate"),
     }
 }
