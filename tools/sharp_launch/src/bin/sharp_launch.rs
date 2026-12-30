@@ -309,7 +309,9 @@ fn main() {
         }
         // redeem <holder.json> <blockhash> <sharp> <mints> <programs> <amount_units> [skip_mask]
         "redeem" => {
-            need(6);
+            if a.len() != 7 && a.len() != 8 {
+                die("redeem takes 6 arguments and an optional skip mask");
+            }
             let payer = keypair(&a[1]);
             let skip: u8 = a.get(7).map(|s| num(s)).unwrap_or(0);
             let ixs = redeem_ixs(&payer.pubkey(), &key(&a[3]), &five(&a[4]), &five(&a[5]), num(&a[6]), skip);
@@ -345,6 +347,8 @@ fn main() {
             allowed.extend_from_slice(&mints);
             let setup = parse_jupiter_setup(&jup, &cranker.pubkey(), &vault_pda(&sharp), &allowed);
             let mut ixs = with_budget(num(&env::var("CRANK_COMPUTE_UNITS").unwrap_or("1400000".into())), fee, setup);
+            // Stray lamports in the vault's wrapped SOL account would fail the crank; sync first.
+            ixs.push(sync_vault_wsol_ix(&sharp));
             ixs.push(crank_ix(&cranker.pubkey(), &sharp, &mints, &five(&a[5]), num(&a[6]), num(&a[7]), num(&a[8]), &program, &metas, data).unwrap_or_else(|e| die(e)));
             let msg = v0::Message::try_compile(&cranker.pubkey(), &ixs, &lookups, blockhash(&a[2])).unwrap_or_else(|e| die(format!("cannot build the transaction: {e}")));
             let locks = msg.account_keys.len() + msg.address_table_lookups.iter().map(|l| l.writable_indexes.len() + l.readonly_indexes.len()).sum::<usize>();
@@ -385,6 +389,11 @@ fn main() {
             }
             if body.is_empty() {
                 die("no position to claim from");
+            }
+            // One SyncNative on the vault's wrapped SOL account, after the claims and in
+            // front of the first crank (see `sync_vault_wsol_ix`).
+            if a.len() > 9 {
+                body.push(sync_vault_wsol_ix(&sharp));
             }
             for spec in &a[9..] {
                 let f: Vec<&str> = spec.splitn(4, ':').collect();

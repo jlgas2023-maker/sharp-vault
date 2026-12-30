@@ -38,7 +38,11 @@ def main():
         print(rpc("getSlot", [{"commitment": "confirmed"}]))
     elif cmd == "now":  # the cluster's own clock (what the vault program sees), not this Mac's
         slot = rpc("getSlot", [{"commitment": "confirmed"}])
-        print(rpc("getBlockTime", [slot]) or int(time.time()) - 30)
+        try:  # a node that has not kept this block answers with an error
+            t = rpc("getBlockTime", [slot])
+        except SystemExit:
+            t = None
+        print(t or int(time.time()) - 30)
     elif cmd == "sig":  # signature of a signed base64 transaction, without sending it
         raw = base64.b64decode(a[0])[1:65]
         n, out = int.from_bytes(raw, "big"), ""
@@ -78,7 +82,10 @@ def main():
         print("metadata json is live:", j["name"], j["symbol"], j["image"])
     elif cmd == "quote":  # IN OUT AMOUNT FILE -> writes the quote, prints: outAmount minOut impact route
         api, mx, slip = os.environ["JUP_API"], os.environ.get("JUP_MAX_ACCOUNTS", "30"), os.environ.get("JUP_SLIPPAGE_BPS", "100")
-        q = http(f"{api}/quote?inputMint={a[0]}&outputMint={a[1]}&amount={a[2]}&slippageBps={slip}&maxAccounts={mx}&swapMode=ExactIn")
+        try:  # Jupiter answers HTTP 400 for a token or pool it does not list (yet)
+            q = http(f"{api}/quote?inputMint={a[0]}&outputMint={a[1]}&amount={a[2]}&slippageBps={slip}&maxAccounts={mx}&swapMode=ExactIn")
+        except Exception as e:
+            sys.exit(f"no quote for {a[1]}: {e}")
         if "outAmount" not in q:
             sys.exit(f"no quote: {json.dumps(q)[:300]}")
         json.dump(q, open(a[3], "w"))
@@ -93,7 +100,10 @@ def main():
             "useSharedAccounts": False,
             "dynamicComputeUnitLimit": False,
         }
-        s = http(os.environ["JUP_API"] + "/swap-instructions", body)
+        try:
+            s = http(os.environ["JUP_API"] + "/swap-instructions", body)
+        except Exception as e:
+            sys.exit(f"no swap instruction: {e}")
         if "swapInstruction" not in s:
             sys.exit(f"no swap instruction: {json.dumps(s)[:300]}")
         json.dump(s, open(a[3], "w"))
@@ -123,6 +133,21 @@ def main():
                     sys.exit(f"lookup table {k} not found")
                 out[k] = v["data"][0]
         json.dump(out, open(a[0], "w"))
+    elif cmd == "table-missing":  # TABLE ADDR,ADDR,... -> those of the addresses the table does not hold yet, comma separated
+        v = acct(a[0])
+        if v is None or v[0] != "AddressLookupTab1e1111111111111111111111111":
+            sys.exit(f"{a[0]} is not a lookup table on this cluster")
+        data = base64.b64decode(v[2])[56:]
+        have = {data[i : i + 32] for i in range(0, len(data), 32)}
+        abc = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+        def raw(s):
+            n = 0
+            for c in s:
+                n = n * 58 + abc.index(c)
+            return n.to_bytes(32, "big")
+
+        print(",".join(x for x in a[1].split(",") if raw(x) not in have))
     elif cmd == "simulate":  # TX_B64 [ACCOUNT] -> runs it on the node WITHOUT sending it; prints ACCOUNT's lamports afterwards
         cfg = {"encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "confirmed"}
         if len(a) > 1:

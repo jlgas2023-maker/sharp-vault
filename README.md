@@ -244,7 +244,7 @@ Do not pause between steps 1, 3 and 4.
   If that is over the network's limits (1232 bytes, 64 accounts) or would fail, it
   drops the last swap and tries again, down to the claim alone. Measured in the
   tests with the stand-in swap program: the claim for both positions plus five stock
-  swaps fit (1141 bytes, 42 accounts). With real Jupiter routes, read (not sent) on
+  swaps fit (1177 bytes, 42 accounts). With real Jupiter routes, read (not sent) on
   2026-12-29, each stock route named 21 to 23 further accounts, so expect the claim
   plus one stock swap, sometimes two. The stock whose floor has been loosening
   longest goes first. `crank.sh` then does the rest, one swap per transaction; those
@@ -277,6 +277,14 @@ Do not pause between steps 1, 3 and 4.
 - `lp_add`: when one of the two waiting accounts holds only rounding dust, an add of
   that dust is the largest add there is, so it passes and starts one 150-slot wait.
   It delays a real add by about a minute and cannot be repeated on the same dust.
+- Anyone can send lamports to the vault's wrapped SOL account with a plain transfer.
+  Until that account is synced, a crank on its own fails with `WrongSpend` (6009) on
+  every swap slot: the program reads the account's token amount, wraps (which counts
+  the stray lamports too), and then requires the amount to be back where it started.
+  Redeem is not affected and no SOL is at risk. `crank.sh` and `collect_fees.sh` put a
+  token program `SyncNative` on that account in front of the first crank in every
+  transaction. Third-party crankers should do the same; anyone can send it, it needs
+  no signer, and it costs about 36 bytes.
 - The starting references rest on two Jupiter quotes and one DexScreener (or
   GeckoTerminal) price at the moment step 3 runs. All three read on-chain pools.
 - Jupiter is not in the test suite. The scripts have not been run against a live

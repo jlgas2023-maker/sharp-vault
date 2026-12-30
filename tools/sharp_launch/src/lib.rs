@@ -797,6 +797,15 @@ pub fn swap_ix(payer: &Pubkey, sharp: &Pubkey, nft_mint: &Pubkey, sol_in: bool, 
 
 // ------------------------------------------------------------------ 5. crank
 
+/// SyncNative on the vault's wrapped SOL account. Goes in front of the first crank in
+/// every crank transaction. Anyone can send lamports to that account with a plain
+/// transfer; until the account is synced the crank's own wrap counts them, its
+/// "wrapped SOL is back where it started" check fails (WrongSpend), and every swap
+/// slot is stuck. With the sync in the same transaction nobody can get in between.
+pub fn sync_vault_wsol_ix(sharp: &Pubkey) -> Instruction {
+    spl_token_interface::instruction::sync_native(&TOK, &ata(&vault_pda(sharp), &WSOL, &TOK)).unwrap()
+}
+
 /// The vault's `crank` instruction around a swap instruction built elsewhere (Jupiter's
 /// swap-instructions API, or the mock in tests). `slot` 0..4 buys a leg, 5 is the buy
 /// and burn, 6 is the liquidity slot (the swap must deliver SHARP to the lp address's

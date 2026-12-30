@@ -67,6 +67,15 @@ resolve_seed() {
   echo "pool seed (auto): $(sol "$SEED_LAMPORTS") SOL"
   SEED_IS_NEW=1
 }
+# quote IN_MINT OUT_MINT AMOUNT FILE: a Jupiter quote. Sets OUT, MIN, IMPACT and ROUTE
+# and writes the quote to FILE. Returns 1 when Jupiter has none (lib.py says why).
+# Not `read ... <<< "$(chain quote ...)"`: that hides a failed quote and reads nothing.
+quote() {
+  local q; OUT=""; MIN=""; IMPACT=""; ROUTE=""
+  q=$(chain quote "$@") || return 1
+  read -r OUT MIN IMPACT ROUTE <<< "$q"
+  [ -n "$ROUTE" ]
+}
 # field "K=V lines" K -> V
 field() { echo "$1" | sed -n "s/^$2=//p"; }
 

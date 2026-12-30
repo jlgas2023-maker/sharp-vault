@@ -13,10 +13,12 @@ source "$(dirname "$0")/common.sh"
 verified_build
 ME=$(payer_address)
 onchain_matches_build; ONCHAIN="$VERIFIED_HASH"
-[ "$(program_authority)" = "$ME" ] || die "your wallet is not the program's upgrade authority, so it cannot sign the record"
 if solana-verify get-program-pda -u "$RPC" --program-id "$PROGRAM_ID" --signer "$ME" >"$TMP/pda" 2>/dev/null && grep -q "$VERIFIED_COMMIT" "$TMP/pda"; then
   echo "the on-chain verify record already exists:"; cat "$TMP/pda"
 else
+  # Only writing the record needs the upgrade authority. With the record already on
+  # chain this step still runs after step 7 (to ask the public verifier again).
+  [ "$(program_authority)" = "$ME" ] || die "your wallet is not the program's upgrade authority, so it cannot sign the record"
   echo "program:  $PROGRAM_ID"
   echo "hash:     $ONCHAIN  (on chain, matches the recorded build)"
   echo "source:   $SOURCE_REPO at commit $VERIFIED_COMMIT"

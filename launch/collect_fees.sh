@@ -20,7 +20,7 @@
 source "$(dirname "$0")/common.sh"
 need SHARP_MINT "Run step 1 first."; need NFT_MINT "Run step 4 first."; need PROGRAMS "Run step 3 first."
 cranker_ready
-source "$(dirname "$0")/crank_lib.sh"
+source launch/crank_lib.sh
 [ "$(chain acct "$VAULT")" != MISSING ] || die "the vault is not open (step 3)"
 [ -n "${VAULT_ALT:-}" ] || echo "NOTE: no lookup table yet (step 3b). Fewer swaps will fit beside the claim."
 BEFORE=$(chain balance "$VAULT")
@@ -40,8 +40,8 @@ for s in $ORDER $P; do
 done
 n=${#SPECS[@]}; SENT=""
 while [ "$n" -ge 1 ]; do
-  chain tables-many "$TMP/t.json" "${VAULT_ALT:-}" "${FILES[@]:0:$n}"
-  if TX=$(tool collect-crank "$CRANKER" "$(chain blockhash)" "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS" "$NFT_MINT" "${LP_NFT_MINT:--}" "$TMP/t.json" "${SPECS[@]:0:$n}") \
+  if chain tables-many "$TMP/t.json" "${VAULT_ALT:-}" "${FILES[@]:0:$n}" \
+     && TX=$(tool collect-crank "$CRANKER" "$(chain blockhash)" "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS" "$NFT_MINT" "${LP_NFT_MINT:--}" "$TMP/t.json" "${SPECS[@]:0:$n}") \
      && chain simulate "$TX" >/dev/null; then
     if chain send "$TX"; then SENT=$n; echo "claim and $n swap(s) landed in one transaction"; fi
     break
@@ -52,4 +52,4 @@ if [ -z "$SENT" ]; then
   echo "no swap could go in the claim's transaction this time; sending the claim on its own"
   chain send "$(claim_only)"
 fi
-AUTO_YES=1 exec "$(dirname "$0")/crank.sh"
+AUTO_YES=1 exec launch/crank.sh

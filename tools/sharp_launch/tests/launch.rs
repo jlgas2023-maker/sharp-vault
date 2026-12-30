@@ -1140,6 +1140,94 @@ fn the_lp_add_minimum_can_always_be_met() {
 /// it the way the tool does (compute budget, both claims, then cranks, with the vault's
 /// lookup table), measures how many mock-swap cranks fit, sends the largest that does,
 /// and shows that a failing crank takes the claim down with it.
+/// R3-1: a lamport sent to the vault's wrapped SOL account with a plain transfer (no
+/// SyncNative) fails a bare crank with WrongSpend. The builder's crank transactions
+/// carry a SyncNative on that account in front of the crank, so they go through.
+#[test]
+fn a_stray_lamport_in_the_vaults_wrapped_sol_account_does_not_stop_a_built_crank() {
+    const WRONG_SPEND: u32 = 6009;
+    let mut l = launch_lp(SOL / 5);
+    let sharp = l.sharp();
+    let vault = vault_pda(&sharp);
+    let wsol_vault = ata(&vault, &WSOL, &TOK);
+    let (mints, programs) = (l.p.mints, l.p.programs);
+    l.deposit(30 * SOL);
+    let josh = l.p.josh.insecure_clone();
+    let mk = spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(&josh.pubkey(), &l.mock_pool, &mints[0], &programs[0]);
+    let to = ata(&l.mock_pool, &mints[0], &programs[0]);
+    let fill = if programs[0] == T22 {
+        spl_token_2022_interface::instruction::mint_to(&T22, &mints[0], &to, &josh.pubkey(), &[], u64::MAX / 4).unwrap()
+    } else {
+        spl_token_interface::instruction::mint_to(&TOK, &mints[0], &to, &josh.pubkey(), &[], u64::MAX / 4).unwrap()
+    };
+    send(&mut l.p.svm, &[mk, fill], &[&josh]).expect("mock inventory");
+
+    let cranker = Keypair::new();
+    l.p.svm.airdrop(&cranker.pubkey(), SOL).unwrap();
+    let amount = SOL / 5;
+    let rate = sharp_vault::RATE_SCALE / 10;
+    let out = (amount as u128 * rate / sharp_vault::RATE_SCALE) as u64;
+    let mock_pool = l.mock_pool;
+    let crank = || -> Instruction {
+        let metas = vec![
+            AccountMeta::new_readonly(vault, true),
+            AccountMeta::new_readonly(mock_pool, false),
+            AccountMeta::new_readonly(TOK, false),
+            AccountMeta::new_readonly(WSOL, false),
+            AccountMeta::new(wsol_vault, false),
+            AccountMeta::new(ata(&mock_pool, &WSOL, &TOK), false),
+            AccountMeta::new_readonly(mints[0], false),
+            AccountMeta::new(to, false),
+            AccountMeta::new(ata(&vault, &mints[0], &programs[0]), false),
+            AccountMeta::new_readonly(programs[0], false),
+        ];
+        let data = mock_swap::instruction::Run { ops: vec![Op::Take(amount), Op::Give(out)] }.data();
+        crank_ix(&cranker.pubkey(), &sharp, &mints, &programs, 0, amount, out, &mock_swap::id(), &metas, data).unwrap()
+    };
+    // What the `crank` command sends after the compute budget: SyncNative, then the crank.
+    let built = || vec![sync_vault_wsol_ix(&sharp), crank()];
+    let sync = sync_vault_wsol_ix(&sharp);
+    assert_eq!((sync.program_id, sync.accounts.len(), sync.accounts[0].pubkey), (TOK, 1, wsol_vault));
+    assert!(sync.accounts.iter().all(|m| !m.is_signer), "anyone can send it");
+
+    send(&mut l.p.svm, &built(), &[&cranker]).expect("a built crank with nothing stray");
+    let had = balance(&l.p.svm, &ata(&vault, &mints[0], &programs[0]));
+    assert_eq!(had, out);
+
+    // The grief: one lamport, no sync.
+    let stray = |l: &mut Lp| {
+        let ix = solana_system_interface::instruction::transfer(&josh.pubkey(), &wsol_vault, 1);
+        send(&mut l.p.svm, &[ix], &[&josh]).expect("stray lamport");
+    };
+    stray(&mut l);
+    l.p.svm.expire_blockhash();
+    // Without the sync the crank is refused...
+    let bare = send(&mut l.p.svm, &[crank()], &[&cranker]);
+    assert_eq!(custom(&bare), Some(WRONG_SPEND), "a bare crank fails on the stray lamport");
+    assert_eq!(balance(&l.p.svm, &ata(&vault, &mints[0], &programs[0])), had);
+    // ...and the transaction the builder makes goes through.
+    let r = send(&mut l.p.svm, &built(), &[&cranker]);
+    if let Err(e) = &r {
+        panic!("built crank with a stray lamport: {:?}\n{:#?}", e.err, e.meta.logs);
+    }
+    assert_eq!(balance(&l.p.svm, &ata(&vault, &mints[0], &programs[0])), 2 * out);
+    // The stray lamport is now one wrapped lamport in the vault's account; it stays there.
+    assert_eq!(balance(&l.p.svm, &wsol_vault), 1);
+    // Again, on top of the leftover, and as a v0 transaction like the tool sends.
+    stray(&mut l);
+    l.p.svm.expire_blockhash();
+    let mut ixs = vec![compute_limit(1_400_000), compute_price(50_000)];
+    ixs.extend(built());
+    let (msg, bytes, locks) = compile_v0(&cranker.pubkey(), &ixs, &[], l.p.svm.latest_blockhash(), 1).unwrap();
+    println!("sync + one mock crank, no lookup table: {bytes} bytes, {locks} accounts");
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&cranker]).unwrap();
+    if let Err(e) = l.p.svm.send_transaction(tx) {
+        panic!("built crank, second stray lamport: {:?}\n{:#?}", e.err, e.meta.logs);
+    }
+    assert_eq!(balance(&l.p.svm, &ata(&vault, &mints[0], &programs[0])), 3 * out);
+    assert_eq!(balance(&l.p.svm, &wsol_vault), 2);
+}
+
 #[test]
 fn claim_and_cranks_go_in_one_transaction() {
     let mut l = launch_lp(SOL / 5);
@@ -1217,6 +1305,9 @@ fn claim_and_cranks_go_in_one_transaction() {
     let build = |n: usize, cranks: &[Instruction], svm: &LiteSVM| {
         let mut ixs = vec![compute_limit(1_400_000), compute_price(50_000)];
         ixs.extend_from_slice(&claims);
+        if n > 0 {
+            ixs.push(sync_vault_wsol_ix(&sharp));
+        }
         ixs.extend_from_slice(&cranks[..n]);
         compile_v0(&cranker.pubkey(), &ixs, &lookups, svm.latest_blockhash(), 1)
     };

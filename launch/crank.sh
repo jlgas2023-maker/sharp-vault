@@ -15,7 +15,7 @@
 source "$(dirname "$0")/common.sh"
 need SHARP_MINT "Run step 1 first."; need PROGRAMS "Run step 3 first."
 cranker_ready
-source "$(dirname "$0")/crank_lib.sh"
+source launch/crank_lib.sh
 INFO=$(vault_info); COOL=$(field "$INFO" POOL_COOLDOWN_SLOTS)
 POOL=$(field "$INFO" POOL)
 echo "$INFO" | grep -E "SPENDABLE|OWED|BURNED|LP_LIQUIDITY"
@@ -45,11 +45,12 @@ lp_add() {
 }
 for s in ${1:-0 1 2 3 4 5 6}; do
   if prepare "$s" "$INFO" "$TMP/j.json"; then
-    chain tables "$TMP/j.json" "$TMP/t.json" "${VAULT_ALT:-}"
-    ask "Send this swap?"
-    [ "$s" -lt 5 ] || wait_slots "$(field "$(vault_info)" POOL_CRANK_SLOT)"
-    TX=$(tool crank "$CRANKER" "$(chain blockhash)" "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS" "$s" "$AMOUNT" "$MIN" "$TMP/j.json" "$TMP/t.json")
-    chain send "$TX" || echo "slot $s $NAME: the swap did not go through (price moved, or another crank came first); nothing was lost, run again later"
+    if chain tables "$TMP/j.json" "$TMP/t.json" "${VAULT_ALT:-}"; then
+      ask "Send this swap?"
+      [ "$s" -lt 5 ] || wait_slots "$(field "$(vault_info)" POOL_CRANK_SLOT)"
+      TX=$(tool crank "$CRANKER" "$(chain blockhash)" "$SHARP_MINT" "$LEG_MINTS" "$PROGRAMS" "$s" "$AMOUNT" "$MIN" "$TMP/j.json" "$TMP/t.json")
+      chain send "$TX" || echo "slot $s $NAME: the swap did not go through (price moved, or another crank came first); nothing was lost, run again later"
+    else echo "slot $s $NAME: a lookup table the route names could not be read. Skipped; nothing was sent, run again later"; fi
   fi
   [ "$s" != 6 ] || lp_add
 done

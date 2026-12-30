@@ -12,7 +12,9 @@ AUTH=$(program_authority)
 if [ "$AUTH" = none ]; then echo "the program is already immutable, and it is the recorded verified build"; exit 0; fi
 [ "$AUTH" = "$(payer_address)" ] || die "the upgrade authority is $AUTH, not your wallet"
 if [ -z "${SKIP_VERIFY_CHECK:-}" ]; then
-  solana-verify get-program-pda -u "$RPC" --program-id "$PROGRAM_ID" --signer "$(payer_address)" 2>/dev/null | grep -q "$VERIFIED_COMMIT" \
+  # Into a file first, not a pipe into `grep -q`: grep stops reading at the first match,
+  # solana-verify then dies on the closed pipe, and with pipefail that reads as "no record".
+  solana-verify get-program-pda -u "$RPC" --program-id "$PROGRAM_ID" --signer "$(payer_address)" >"$TMP/pda" 2>/dev/null && grep -q "$VERIFIED_COMMIT" "$TMP/pda" \
     || die "the verified-build record is not on chain yet. Run ./launch/2b_verify.sh first (or set SKIP_VERIFY_CHECK=1 to give the record up for good)."
 fi
 echo "IRREVERSIBLE: after this nobody, including you, can change or fix the vault program."

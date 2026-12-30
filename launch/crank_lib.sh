@@ -17,6 +17,7 @@ impact_ok() { python3 -c "import sys; sys.exit(0 if abs(float(sys.argv[1]))*100 
 # wait the two slots share.
 prepare() {
   local s="$1" info="$2" file="$3" owed min_swap min_pool pool need pi cap floor dest out_mint
+  rm -f "$file" "$file.q"
   owed=$(field "$info" "OWED$s"); min_swap=$(field "$info" MIN_SWAP); min_pool=$(field "$info" MIN_POOL_SWAP); pool=$(field "$info" POOL)
   need=$min_swap
   if [ "$s" = 5 ]; then NAME="SHARP (buy and burn)"; out_mint="$SHARP_MINT"; dest=$(field "$A" VAULT_SHARP); need=$min_pool
@@ -32,14 +33,14 @@ prepare() {
     # Priced off the SHARP/SOL pool itself: at most 0.25% of the pool's SOL per swap,
     # and no worse than 1.5% under the pool's price. MAX_LAMPORTS is not applied
     # here: the program refuses less than half of this amount.
-    pi=$(pool_info "$pool"); cap=$(field "$pi" POOL_CRANK_CAP); floor=$(field "$pi" POOL_FLOOR_RATE)
+    pi=$(pool_info "$pool") || return 1; cap=$(field "$pi" POOL_CRANK_CAP); floor=$(field "$pi" POOL_FLOOR_RATE)
     [ "$AMOUNT" -le "$cap" ] || { echo "slot $s $NAME: $AMOUNT lamports waiting, this swap takes $cap (0.25% of the pool's SOL); run again for the rest"; AMOUNT=$cap; }
     if [ "$AMOUNT" -lt "$min_pool" ]; then echo "slot $s $NAME: the pool is too small for a swap right now, skipped"; return 1; fi
     if [ "$(field "$pi" POOL_FEE_NOW_BPS_X100)" -gt 12500 ]; then
       echo "slot $s $NAME: the pool fee is $(field "$pi" POOL_FEE_NOW_BPS_X100)/1000000 right now, above what the program's floor allows (the opening fee has not stepped down yet, or the fee was raised). Waiting; the SOL stays in the vault."
       return 1
     fi
-    read -r OUT MIN IMPACT ROUTE <<< "$(chain quote "$WSOL" "$out_mint" "$AMOUNT" "$file.q")"
+    quote "$WSOL" "$out_mint" "$AMOUNT" "$file.q" || { echo "slot $s $NAME: no Jupiter quote right now. It waits; the SOL stays in the vault."; return 1; }
   else
     floor=$(field "$info" "FLOOR_RATE$s")
     [ -z "${MAX_LAMPORTS:-}" ] || [ "$AMOUNT" -le "$MAX_LAMPORTS" ] || AMOUNT=$(max "$MAX_LAMPORTS" "$min_swap")
@@ -47,7 +48,7 @@ prepare() {
     # MIN_SWAP. At exactly MIN_SWAP the looser MAX_IMPACT_AT_MIN_PCT applies, because
     # there is no smaller swap to fall back to. Over that, the stock waits.
     while :; do
-      read -r OUT MIN IMPACT ROUTE <<< "$(chain quote "$WSOL" "$out_mint" "$AMOUNT" "$file.q")"
+      quote "$WSOL" "$out_mint" "$AMOUNT" "$file.q" || { echo "slot $s $NAME: no Jupiter quote right now. It waits; the SOL stays in the vault."; return 1; }
       if [ "$AMOUNT" -gt "$min_swap" ]; then
         impact_ok "$IMPACT" "${MAX_IMPACT_PCT:-0.5}" && break
         if [ $((AMOUNT / 2)) -ge "$min_swap" ]; then AMOUNT=$((AMOUNT / 2)); else AMOUNT=$min_swap; fi
@@ -64,6 +65,6 @@ prepare() {
     return 1
   fi
   MIN=$(max "$MIN" "$FLOOR_MIN")
-  chain swap-ix "$file.q" "$VAULT" "$dest" "$file"
+  chain swap-ix "$file.q" "$VAULT" "$dest" "$file" || { echo "slot $s $NAME: Jupiter gave no swap instruction right now. It waits; the SOL stays in the vault."; return 1; }
   echo "slot $s $NAME: $AMOUNT lamports -> about $OUT units (at least $MIN; the program's floor is $FLOOR_MIN) via $ROUTE, impact $IMPACT"
 }

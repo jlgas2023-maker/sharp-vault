@@ -48,7 +48,9 @@ finish() {
   echo "left loose in your wallet: $(chain token-balance "$(tool ata "$ME" "$SHARP_MINT" "$TOKEN_PROGRAM")") SHARP units"
   echo "Step 4 done. Pool = $POOL"
   # Straight on to the vault's own position, no stop in between.
-  AUTO_YES=1 "$(dirname "$0")/4b_lp_position.sh"
+  # common.sh has moved to the repo root, so "$(dirname "$0")" no longer points at launch/
+  # when this was started as ./4_pool.sh (go.sh does that).
+  AUTO_YES=1 launch/4b_lp_position.sh
   exit 0
 }
 if [ "$(chain acct "$POOL")" != MISSING ]; then

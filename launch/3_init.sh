@@ -40,10 +40,11 @@ need QUOTE_LAMPORTS_B "Set it in launch/amounts.env (a second quote size, e.g. 1
 [ "$QUOTE_LAMPORTS_B" != "$QUOTE_LAMPORTS" ] || die "QUOTE_LAMPORTS_B must differ from QUOTE_LAMPORTS"
 RATES=""
 for i in 0 1 2 3 4; do
-  read -r OUT MIN IMPACT ROUTE <<< "$(chain quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS" "$TMP/q.json")"
-  read -r OUT_B MIN_B IMPACT_B ROUTE_B <<< "$(chain quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS_B" "$TMP/qb.json")"
-  read -r OUT_C SOURCE TOKEN_USD SOL_USD <<< "$(chain ref-out "${MINTS[$i]}" "$QUOTE_LAMPORTS")" \
-    || die "${NAMES[$i]}: no independent price to check the quote against. Nothing was opened; try again later."
+  quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS_B" "$TMP/qb.json" || die "${NAMES[$i]}: no Jupiter quote for $QUOTE_LAMPORTS_B lamports. Nothing was opened; try again."
+  OUT_B=$OUT; IMPACT_B=$IMPACT; ROUTE_B=$ROUTE
+  quote "$WSOL" "${MINTS[$i]}" "$QUOTE_LAMPORTS" "$TMP/q.json" || die "${NAMES[$i]}: no Jupiter quote for $QUOTE_LAMPORTS lamports. Nothing was opened; try again."
+  C=$(chain ref-out "${MINTS[$i]}" "$QUOTE_LAMPORTS") || die "${NAMES[$i]}: no independent price to check the quote against. Nothing was opened; try again later."
+  read -r OUT_C SOURCE TOKEN_USD SOL_USD <<< "$C"
   [ -n "${OUT_C:-}" ] || die "${NAMES[$i]}: no independent price to check the quote against. Nothing was opened; try again later."
   R=$(tool rate "$QUOTE_LAMPORTS" "$OUT"); R_B=$(tool rate "$QUOTE_LAMPORTS_B" "$OUT_B"); R_C=$(tool rate "$QUOTE_LAMPORTS" "$OUT_C")
   SPREAD=$(chain spread "$R" "$R_B" "$R_C")
